@@ -69,6 +69,12 @@ jobs:
           $opencvDir = Split-Path -Parent $cfg
           Write-Host "OpenCVConfig.cmake: $cfg"
           Write-Host "OpenCV_DIR: $opencvDir"
+          # 诊断：列出 conda OpenCV 的库和头文件实际布局
+          Write-Host "=== Library/lib 下的 opencv 库 ==="
+          Get-ChildItem "$prefix\Library\lib" -Filter "opencv*.lib" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  LIB: $($_.Name)" }
+          Write-Host "=== Library/include/opencv4 是否存在 ==="
+          Write-Host "  include: $(Test-Path "$prefix\Library\include\opencv4")"
+          Write-Host "  include2: $(Test-Path "$prefix\Library\include\opencv")"
           "OPENCV_DIR=$opencvDir" >> $env:GITHUB_ENV
           "CONDA_PREFIX=$prefix" >> $env:GITHUB_ENV
 
