@@ -1,8 +1,8 @@
 name: Build WBBeauty OFX Plugin (Windows)
 
 # 在微软云端 Windows 服务器自动编译达芬奇美颜插件。
-# OpenCV 改用 conda-forge 预编译包（从 ANACONDA CDN 下载，远快于 GitHub Releases 的 174MB 安装包）。
-# 产物：WBBeauty-Windows 工件，含 WBBeauty.ofx 及其依赖的 OpenCV DLL。
+# OpenCV 用 conda-forge 预编译包（ANACONDA CDN，快）。
+# 产物：WBBeauty-Windows 工件 = WBBeauty.ofx + 依赖 DLL。
 
 on:
   push:
@@ -20,12 +20,11 @@ jobs:
       - name: 安装 CMake
         uses: lukka/get-cmake@latest
 
-      - name: 用 conda-forge 安装 OpenCV（预编译，快速）
+      - name: 用 conda-forge 安装 OpenCV
         id: opencv
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          # 定位 conda（windows-latest 镜像自带 Miniconda）
           $candidates = @(
             "C:\Miniconda\Scripts\conda.exe",
             "$env:USERPROFILE\miniconda3\Scripts\conda.exe",
@@ -39,28 +38,42 @@ jobs:
           if (-not $condaExe) { throw "找不到 conda" }
           Write-Host "使用 conda: $condaExe"
 
-          # 显式指定 python=3.11：runner 默认 pin 了 python=3.14，与 opencv 4.10 冲突
+          # runner 默认 pin python=3.14，与 opencv 4.10 冲突，显式指定 3.11
           & $condaExe install -y -q -c conda-forge "python=3.11" "opencv=4.10"
           if ($LASTEXITCODE -ne 0) { throw "conda 安装 OpenCV 失败" }
 
-          $prefix = (& $condaExe info --base).Trim()
-          $lib = "$prefix\Library"
-          $cfg = "$lib\lib\cmake\opencv4\OpenCVConfig.cmake"
-          if (-not (Test-Path $cfg)) {
-            # 兼容另一种目录布局
-            $cfg = Get-ChildItem -Path $prefix -Filter "OpenCVConfig.cmake" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
-            if ($cfg) { $lib = $cfg.Substring(0, $cfg.IndexOf('\lib\cmake')) }
+          # 用固定候选路径，不依赖 conda info --base（其输出含 TLS 警告会污染字符串）
+          $prefixCandidates = @(
+            "C:\Miniconda",
+            "$env:USERPROFILE\miniconda3",
+            "C:\ProgramData\miniconda3"
+          )
+          $cfg = $null
+          foreach ($p in $prefixCandidates) {
+            $probe = "$p\Library\lib\cmake\opencv4\OpenCVConfig.cmake"
+            if (Test-Path $probe) { $cfg = $probe; $prefix = $p; break }
           }
-          if (-not (Test-Path $cfg)) { throw "未找到 OpenCVConfig.cmake" }
-          Write-Host "OpenCV 配置: $cfg"
-          "CMAKE_PREFIX_PATH=$lib" >> $env:GITHUB_ENV
-          "OPENCV_LIB=$lib" >> $env:GITHUB_ENV
+          if (-not $cfg) {
+            # 兜底：限定在候选前缀内递归找，取路径最短者
+            foreach ($p in $prefixCandidates) {
+              if (-not (Test-Path $p)) { continue }
+              $found = Get-ChildItem -Path $p -Filter "OpenCVConfig.cmake" -Recurse -ErrorAction SilentlyContinue |
+                       Sort-Object { $_.FullName.Length } | Select-Object -First 1
+              if ($found) { $cfg = $found.FullName; $prefix = $p; break }
+            }
+          }
+          if (-not $cfg) { throw "未找到 OpenCVConfig.cmake" }
+          $opencvDir = Split-Path -Parent $cfg
+          Write-Host "OpenCVConfig.cmake: $cfg"
+          Write-Host "OpenCV_DIR: $opencvDir"
+          "OPENCV_DIR=$opencvDir" >> $env:GITHUB_ENV
+          "CONDA_PREFIX=$prefix" >> $env:GITHUB_ENV
 
       - name: CMake 配置
         shell: pwsh
         run: |
           cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
-            -DCMAKE_PREFIX_PATH="$env:CMAKE_PREFIX_PATH" `
+            -DOpenCV_DIR="$env:OPENCV_DIR" `
             -DWB_BUILD_TESTS=OFF
 
       - name: 编译插件
@@ -76,12 +89,12 @@ jobs:
           $out = "artifact"
           New-Item -ItemType Directory -Force -Path $out | Out-Null
           Copy-Item $ofx.FullName "$out\WBBeauty.ofx"
-          # 复制 conda opencv 的运行期 DLL
-          $bin = "$env:OPENCV_LIB\bin"
+          # 复制 conda opencv 的运行期 DLL（opencv_* 及其依赖）
+          $bin = "$env:CONDA_PREFIX\Library\bin"
           if (Test-Path $bin) {
-            Get-ChildItem -Path $bin -Filter "opencv_*.dll" -ErrorAction SilentlyContinue | ForEach-Object {
-              Copy-Item $_.FullName $out -Force
-            }
+            Get-ChildItem -Path $bin -Filter "*.dll" -ErrorAction SilentlyContinue |
+              Where-Object { $_.Name -like "opencv*" -or $_.Name -match "^(libjpeg|libpng|libtiff|zlib|libwebp|libopenjp2|quirc|libprotobuf|lldisasm)" } |
+              ForEach-Object { Copy-Item $_.FullName $out -Force -ErrorAction SilentlyContinue }
           }
           Write-Host "产物清单:"
           Get-ChildItem $out | ForEach-Object { Write-Host "  $($_.Name)  $([math]::Round($_.Length/1MB,1)) MB" }
