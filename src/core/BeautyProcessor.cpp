@@ -103,6 +103,17 @@ void BeautyProcessor::process(cv::Mat &bgr, const BeautySettings &s) {
     }
     m_lastFaceCount = static_cast<int>(faces.size());
 
+    // 记录本帧人脸框信息（供宿主绘制）。先全部记录，随后标记哪些被选中。
+    m_lastFaceBoxes.clear();
+    m_lastFaceBoxes.reserve(faces.size());
+    for (const auto &f : faces) {
+        FaceBoxInfo info;
+        info.id = f.id;
+        info.bbox = f.bbox;
+        info.selected = f.valid && (s.targetFace < 0 || f.id == s.targetFace);
+        m_lastFaceBoxes.push_back(info);
+    }
+
     if (s.needsBody()) {
         if (!m_bodyInitAttempted) {
             m_bodyDetector.init();

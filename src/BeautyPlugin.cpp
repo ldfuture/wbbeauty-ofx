@@ -119,6 +119,7 @@ static const char *P_EYELINER="eyeliner", *P_PUPIL="pupil", *P_TEETH="teeth";
 static const char *P_BODYSLIM="bodySlim", *P_WAIST="waist", *P_LEGS="longLegs";
 static const char *P_HEAD="smallHead", *P_SHOULDER="shoulder";
 static const char *P_TARGETFACE="targetFace", *P_CONF="detectConf", *P_LBFMODEL="lbfModel";
+static const char *P_SHOWBOX="showFaceBox";
 
 // ---------------------------------------------------------------------------
 // 实例数据
@@ -132,7 +133,7 @@ struct BeautyInstance {
     OfxParamHandle hFaceSlim, hEyeBig, hNoseSlim, hChin, hMouth, hFull;
     OfxParamHandle hLipstick, hBlush, hContour, hEyeShadow, hEyebrow, hEyeliner, hPupil, hTeeth;
     OfxParamHandle hBodySlim, hWaist, hLegs, hHead, hShoulder;
-    OfxParamHandle hTargetFace, hConf, hLbfModel, hEnable;
+    OfxParamHandle hTargetFace, hConf, hLbfModel, hEnable, hShowBox;
 };
 
 static BeautyInstance* getInstance(OfxImageEffectHandle effect) {
@@ -239,6 +240,19 @@ static OfxStatus beautyDescribeInContext(OfxImageEffectHandle effect,
     setLabel(props, "启用美颜", nullptr);
     gPropSuite->propSetInt(props, kOfxParamPropDefault, 0, 1);
 
+    // 分组 0：人脸管理（检测框 + 目标人脸选择）——放在最前面，方便使用
+    defineGroup(params, "grpFaceMgr", "人脸管理");
+    gParamSuite->paramDefine(params, kOfxParamTypeBoolean, P_SHOWBOX, &props);
+    setLabel(props, "显示人脸框", "开启后在画面上标出检测到的人脸及ID；框为红色=应用中，灰色=跳过");
+    gPropSuite->propSetInt(props, kOfxParamPropDefault, 0, 0);
+    gPropSuite->propSetString(props, kOfxParamPropParent, 0, "grpFaceMgr");
+    gParamSuite->paramDefine(params, kOfxParamTypeInteger, P_TARGETFACE, &props);
+    setLabel(props, "应用人脸", "-1=全部人脸；0=ID 0；1=ID 1 …（配合\"显示人脸框\"看ID）");
+    gPropSuite->propSetInt(props, kOfxParamPropDefault, 0, -1);
+    gPropSuite->propSetInt(props, kOfxParamPropMin, 0, -1);
+    gPropSuite->propSetInt(props, kOfxParamPropMax, 0, 20);
+    gPropSuite->propSetString(props, kOfxParamPropParent, 0, "grpFaceMgr");
+
     // 分组 1：皮肤管理
     defineGroup(params, "grpSkin", "皮肤管理");
     defineDouble(params, P_SMOOTH,   "磨皮", "0-100，过高失去纹理", 0, 0, 1, "grpSkin");
@@ -278,14 +292,7 @@ static OfxStatus beautyDescribeInContext(OfxImageEffectHandle effect,
 
     // 分组 5：高级
     defineGroup(params, "grpAdv", "高级设置");
-    gParamSuite->paramDefine(params, kOfxParamTypeInteger, P_TARGETFACE, &props);
-    setLabel(props, "目标人脸ID", "-1 表示全部人脸");
-    gPropSuite->propSetInt(props, kOfxParamPropDefault, 0, -1);
-    gPropSuite->propSetInt(props, kOfxParamPropMin, 0, -1);
-    gPropSuite->propSetInt(props, kOfxParamPropMax, 0, 20);
-    gPropSuite->propSetString(props, kOfxParamPropParent, 0, "grpAdv");
-
-    defineDouble(params, P_CONF, "检测置信度", "人脸检测阈值", 0.6, 0.1, 0.95, "grpAdv");
+    defineDouble(params, P_CONF, "检测置信度", "人脸检测阈值（调小可检测更多人脸）", 0.6, 0.1, 0.95, "grpAdv");
 
     gParamSuite->paramDefine(params, kOfxParamTypeString, P_LBFMODEL, &props);
     setLabel(props, "LBF模型路径", "68点模型lbfmodel.yaml绝对路径，留空用几何方案");
@@ -327,6 +334,7 @@ static OfxStatus beautyCreateInstance(OfxImageEffectHandle effect,
     cacheParam(params, P_SHOULDER, inst->hShoulder);
     cacheParam(params, P_TARGETFACE, inst->hTargetFace); cacheParam(params, P_CONF, inst->hConf);
     cacheParam(params, P_LBFMODEL, inst->hLbfModel); cacheParam(params, P_ENABLE, inst->hEnable);
+    cacheParam(params, P_SHOWBOX, inst->hShowBox);
     return kOfxStatOK;
 }
 
@@ -384,7 +392,8 @@ struct ImgInfo {
     void *data = nullptr;
     int rowBytes = 0;
     int bitDepth = 0;
-    bool isAlpha = false;
+    int channels = 4;   // 3 = RGB, 4 = RGBA
+    bool isFloat = false;
     int x1=0,y1=0,x2=0,y2=0;
 };
 
@@ -394,10 +403,19 @@ static bool getImage(OfxImageClipHandle clip, OfxTime t, ImgInfo &out) {
     out.handle = img;
     gPropSuite->propGetPointer(img, kOfxImagePropData, 0, &out.data);
     gPropSuite->propGetInt(img, kOfxImagePropRowBytes, 0, &out.rowBytes);
-    gPropSuite->propGetInt(img, kOfxImageEffectPropPixelDepth, 0, &out.bitDepth);
+    // 位深是字符串属性（kOfxImageEffectPropPixelDepth），值为 "OfxBitDepthFloat"/"OfxBitDepthByte"
+    char *depthStr = nullptr;
+    out.isFloat = false;
+    if (gPropSuite->propGetString(img, kOfxImageEffectPropPixelDepth, 0, &depthStr) == kOfxStatOK && depthStr) {
+        out.isFloat = (std::strcmp(depthStr, kOfxBitDepthFloat) == 0);
+    }
+    // 通道数：读实际 components，默认按 4 通道；RGB 时为 3
+    out.channels = 4;
     char *comps = nullptr;
-    gPropSuite->propGetString(img, kOfxImageEffectPropComponents, 0, &comps);
-    out.isAlpha = comps && std::strcmp(comps, kOfxImageComponentAlpha) == 0;
+    if (gPropSuite->propGetString(img, kOfxImageEffectPropComponents, 0, &comps) == kOfxStatOK && comps) {
+        if (std::strcmp(comps, kOfxImageComponentRGB) == 0) out.channels = 3;
+        else if (std::strcmp(comps, kOfxImageComponentAlpha) == 0) out.channels = 1;
+    }
     gPropSuite->propGetIntN(img, kOfxImagePropBounds, 4, &out.x1);
     return true;
 }
@@ -448,56 +466,90 @@ static OfxStatus beautyRender(OfxImageEffectHandle effect,
         }
     }
 
-    // 剪辑句柄
-    OfxImageClipHandle srcClip, dstClip;
-    gEffectSuite->clipGetHandle(effect, kOfxImageEffectSimpleSourceClipName, &srcClip, nullptr);
-    gEffectSuite->clipGetHandle(effect, kOfxImageEffectOutputClipName, &dstClip, nullptr);
+    // 是否绘制人脸框
+    bool showBox = getI(inst->hShowBox, t, 0) != 0;
 
+    // 整个图像链路必须做异常保护：OFX 插件里抛出的 C++ 异常会传播到
+    // 宿主（达芬奇）导致整个程序闪退。任何异常都吞掉并原样输出。
+    OfxImageClipHandle srcClip = nullptr, dstClip = nullptr;
     ImgInfo src, dst;
-    if (!getImage(srcClip, t, src)) return kOfxStatFailed;
-    if (!getImage(dstClip, t, dst)) {
-        gEffectSuite->clipReleaseImage(src.handle);
-        return kOfxStatFailed;
+    bool srcGot = false, dstGot = false;
+    try {
+        // 剪辑句柄
+        gEffectSuite->clipGetHandle(effect, kOfxImageEffectSimpleSourceClipName, &srcClip, nullptr);
+        gEffectSuite->clipGetHandle(effect, kOfxImageEffectOutputClipName, &dstClip, nullptr);
+
+        if (!getImage(srcClip, t, src)) return kOfxStatFailed;
+        srcGot = true;
+        if (!getImage(dstClip, t, dst)) return kOfxStatFailed;
+        dstGot = true;
+
+        int width = src.x2 - src.x1, height = src.y2 - src.y1;
+        if (width <= 0 || height <= 0 || !src.data || !dst.data) return kOfxStatOK;
+
+        // 关键修复：按实际通道数构造 Mat。之前硬编码 4 通道，达芬奇传
+        // RGB(3通道) 时按 BGRA 解析会越界读内存 -> 宿主闪退。
+        int sCh = src.channels;   // 3 或 4（1=Alpha 不支持，跳过）
+        int dCh = dst.channels;
+        if (sCh < 3 || dCh < 3) return kOfxStatOK;
+        int sType = CV_MAKETYPE(src.isFloat ? CV_32F : CV_8U, sCh);
+        int dType = CV_MAKETYPE(dst.isFloat ? CV_32F : CV_8U, dCh);
+        // 注意：src.data 指向 bounds 起点，rowBytes 已包含对齐
+        cv::Mat srcMat(height, width, sType, src.data, src.rowBytes);
+        cv::Mat dstMat(height, width, dType, dst.data, dst.rowBytes);
+
+        // 源 -> 8U BGR（3 通道）
+        cv::Mat src8;
+        if (src.isFloat) {
+            srcMat.convertTo(src8, CV_8UC(sCh), 255.0);
+        } else {
+            src8 = srcMat;
+        }
+        cv::Mat bgr;
+        if (sCh == 4) cv::cvtColor(src8, bgr, cv::COLOR_BGRA2BGR);
+        else          cv::cvtColor(src8, bgr, cv::COLOR_RGB2BGR);
+
+        if (s.enabled) inst->processor.process(bgr, s);
+
+        // 绘制人脸框（在 BGR 上画，随后一起写回输出）
+        if (showBox && inst->processor.isReady()) {
+            const auto &boxes = inst->processor.faceBoxes();
+            int idx = 0;
+            for (const auto &fb : boxes) {
+                cv::Rect r = fb.bbox;
+                if (r.width <= 0 || r.height <= 0) { ++idx; continue; }
+                cv::Scalar color = fb.selected ? cv::Scalar(0, 0, 255) : cv::Scalar(128, 128, 128);
+                cv::rectangle(bgr, r, color, 2);
+                char idbuf[32];
+                std::snprintf(idbuf, sizeof(idbuf), "ID:%d", fb.id);
+                cv::putText(bgr, idbuf, cv::Point(r.x, std::max(0, r.y - 4)),
+                            cv::FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv::LINE_AA);
+                ++idx;
+            }
+        }
+
+        // BGR（3 通道）-> 目标通道/位深
+        cv::Mat outC;
+        if (dCh == 4) cv::cvtColor(bgr, outC, cv::COLOR_BGR2BGRA);
+        else          cv::cvtColor(bgr, outC, cv::COLOR_BGR2RGB);
+
+        if (dst.isFloat) {
+            cv::Mat f32;
+            outC.convertTo(f32, CV_32FC(dCh), 1.0 / 255.0);
+            f32.copyTo(dstMat);
+        } else {
+            outC.copyTo(dstMat);
+        }
+    } catch (const cv::Exception &e) {
+        diagLog(std::string("[异常] OpenCV: ") + e.what());
+    } catch (const std::exception &e) {
+        diagLog(std::string("[异常] std: ") + e.what());
+    } catch (...) {
+        diagLog("[异常] 未知异常，已跳过本帧处理");
     }
 
-    int width = src.x2 - src.x1, height = src.y2 - src.y1;
-    if (width <= 0 || height <= 0 || !src.data || !dst.data) {
-        gEffectSuite->clipReleaseImage(src.handle);
-        gEffectSuite->clipReleaseImage(dst.handle);
-        return kOfxStatOK;
-    }
-
-    char *depthStr = nullptr;
-    gPropSuite->propGetString(src.handle, kOfxImageEffectPropPixelDepth, 0, &depthStr);
-    bool isFloat = depthStr && std::strcmp(depthStr, kOfxBitDepthFloat) == 0;
-
-    // 本插件声明支持 RGBA/RGB，源通常是 RGBA（4 通道）
-    cv::Mat srcMat(height, width, isFloat ? CV_32FC4 : CV_8UC4, src.data, src.rowBytes);
-    cv::Mat dstMat(height, width, isFloat ? CV_32FC4 : CV_8UC4, dst.data, dst.rowBytes);
-
-    cv::Mat bgr;
-    if (isFloat) {
-        cv::Mat bgr8;
-        srcMat.convertTo(bgr8, CV_8U, 255.0);
-        cv::cvtColor(bgr8, bgr, cv::COLOR_BGRA2BGR);
-    } else {
-        cv::cvtColor(srcMat, bgr, cv::COLOR_BGRA2BGR);
-    }
-
-    if (s.enabled) inst->processor.process(bgr, s);
-
-    cv::Mat bgra;
-    cv::cvtColor(bgr, bgra, cv::COLOR_BGR2BGRA);
-    if (isFloat) {
-        cv::Mat f32;
-        bgra.convertTo(f32, CV_32F, 1.0/255.0);
-        f32.copyTo(dstMat);
-    } else {
-        bgra.copyTo(dstMat);
-    }
-
-    gEffectSuite->clipReleaseImage(src.handle);
-    gEffectSuite->clipReleaseImage(dst.handle);
+    if (srcGot) gEffectSuite->clipReleaseImage(src.handle);
+    if (dstGot) gEffectSuite->clipReleaseImage(dst.handle);
     return kOfxStatOK;
 }
 

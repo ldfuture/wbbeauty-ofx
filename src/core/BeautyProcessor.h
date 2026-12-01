@@ -42,6 +42,14 @@ public:
     // 是否检测器已就绪（供宿主诊断日志使用）
     bool isReady() const { return m_initialized && m_faceDetector.isReady(); }
 
+    // 供宿主绘制人脸框：返回上一帧检测到的人脸（含 id / bbox / 是否被选中）。
+    struct FaceBoxInfo {
+        int     id = -1;
+        cv::Rect bbox;
+        bool    selected = false;   // 是否应用了美颜（受 targetFace 过滤）
+    };
+    const std::vector<FaceBoxInfo> &faceBoxes() const { return m_lastFaceBoxes; }
+
 private:
     FaceDetector   m_faceDetector;
     FaceLandmarker m_landmarker;
@@ -51,6 +59,7 @@ private:
     bool m_bodyInitAttempted = false;
     int  m_lastFaceCount = 0;
     int  m_lastBodyCount = 0;
+    std::vector<FaceBoxInfo> m_lastFaceBoxes;
 };
 
 } // namespace dvbeauty
