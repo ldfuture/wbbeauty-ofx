@@ -509,8 +509,16 @@ static void registerDllSearchPath() {
             for (int i = (int)n - 1; i >= 0; --i) {
                 if (path[i] == '\\' || path[i] == '/') { path[i] = '\0'; break; }
             }
-            AddDllDirectoryA(path);  // Win8+，影响后续 LoadLibrary
-            SetDllDirectoryA(path);  // 兼容旧行为
+            // SetDllDirectory 对所有 Windows 版本生效，足够让后续加载找到 DLL
+            SetDllDirectoryA(path);
+            // AddDllDirectory 是 Win8+ API，头文件可能未声明，用动态方式调用（更稳妥）
+            typedef BOOL (WINAPI *PFN_AddDllDirectory)(LPCSTR);
+            HMODULE k32 = GetModuleHandleA("kernel32.dll");
+            if (k32) {
+                PFN_AddDllDirectory pAdd =
+                    reinterpret_cast<PFN_AddDllDirectory>(GetProcAddress(k32, "AddDllDirectory"));
+                if (pAdd) pAdd(path);
+            }
         }
     }
 }
