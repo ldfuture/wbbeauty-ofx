@@ -24,9 +24,14 @@ jobs:
         shell: pwsh
         run: |
           $installer = "$env:TEMP\opencv-4.10.0-windows.exe"
-          Invoke-WebRequest `
-            -Uri "https://github.com/opencv/opencv/releases/download/4.10.0/opencv-4.10.0-windows.exe" `
-            -OutFile $installer -UseBasicParsing
+          # 用 curl.exe（runner 自带）下载，支持断点续传和重试，比 Invoke-WebRequest 稳定得多
+          curl.exe -L --retry 5 --retry-delay 3 --connect-timeout 30 `
+            -o $installer `
+            "https://github.com/opencv/opencv/releases/download/4.10.0/opencv-4.10.0-windows.exe"
+          if (-not (Test-Path $installer) -or (Get-Item $installer).Length -lt 100MB) {
+            throw "OpenCV 下载失败或文件不完整"
+          }
+          Write-Host "下载完成: $([math]::Round((Get-Item $installer).Length/1MB)) MB"
           Start-Process -FilePath $installer -ArgumentList @("/S", "/D=C:\opencv") -Wait
           if (-not (Test-Path "C:\opencv\build\OpenCVConfig.cmake")) {
             throw "OpenCV 解压失败"
