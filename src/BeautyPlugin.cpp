@@ -650,20 +650,43 @@ static OfxStatus beautyMainInner(const char *action, const void *handle,
 // 结构化异常(SEH)总防线
 // 达芬奇加载的 OFX 插件里，任何访问违规 / DLL 加载失败都会抛出 SEH，
 // C++ try/catch 无法捕获，直接传播到宿主导致整个达芬奇闪退。
-// 这里在最外层用 __try/__except 兜底：任何 SEH 都被吞掉并记录日志，
+// 这里在最外层用 __try/__except 兜底：任何 SEH 都被吞掉，
 // 最坏情况是本插件本次 action 失效，但绝不再拖垮达芬奇。
-// 注意：__try 块内不能有需析构的 C++ 对象，故分派逻辑放在 beautyMainInner。
+//
+// 关键：MSVC 的 C2712 要求含 __try 的函数内不能有任何需析构的 C++ 对象。
+// 因此 SEH 执行器 sehInvoke 只做 POD 操作（指针赋值 + 返回），
+// 真正的分派逻辑在 beautyMainInner（独立函数，自己的栈帧展开），
+// 日志也移到 __try 之外的 beautyMain 里。
 // ---------------------------------------------------------------------------
+#if defined(_WIN32)
+static int sehInvoke(OfxStatus *outStatus, const char *action, const void *handle,
+                     OfxPropertySetHandle inArgs, OfxPropertySetHandle outArgs,
+                     volatile DWORD *outCode) {
+    __try {
+        *outStatus = beautyMainInner(action, handle, inArgs, outArgs);
+        return 1;  // 正常返回
+    }
+    __except (*outCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+        return 0;  // 捕获到结构化异常
+    }
+}
+#endif
+
 static OfxStatus beautyMain(const char *action, const void *handle,
                              OfxPropertySetHandle inArgs, OfxPropertySetHandle outArgs) {
 #if defined(_WIN32)
-    __try {
-        return beautyMainInner(action, handle, inArgs, outArgs);
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) {
-        diagLog("[致命] 捕获结构化异常(SEH)，已阻止崩溃传播到宿主");
+    OfxStatus st = kOfxStatFailed;
+    volatile DWORD code = 0;
+    int ok = sehInvoke(&st, action, handle, inArgs, outArgs, &code);
+    if (!ok) {
+        char buf[96];
+        std::snprintf(buf, sizeof(buf),
+                      "[致命] 捕获结构化异常(SEH) code=0x%X，已阻止崩溃传播到宿主",
+                      (unsigned)code);
+        diagLog(buf);
         return kOfxStatFailed;
     }
+    return st;
 #else
     return beautyMainInner(action, handle, inArgs, outArgs);
 #endif
