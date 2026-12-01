@@ -526,24 +526,33 @@ static OfxStatus beautyRender(OfxImageEffectHandle effect,
         if (ok) inst->lastModelPath = modelPath;
     }
 
-    // 诊断日志（每帧记录一次关键状态，便于验证参数是否生效）。
-    // 通过检测置信度参数的变化确保日志在调参时被刷新。
+    // 诊断日志：任一参数变化或周期性刷新，确保用户调任何滑块都能立刻在日志里看到。
     {
-        static double lastSmooth = -1;
-        bool paramsChanged = (std::abs(s.smooth - lastSmooth) > 1e-6);
-        if (paramsChanged || !inst->initialized) lastSmooth = s.smooth;
+        static double lastVals[16];
+        static bool firstLog = true;
+        const double vals[16] = {
+            s.smooth, s.whiten, s.ruddy, s.evenSkin, s.deWrinkle, s.sharpen,
+            s.faceSlim, s.eyeBig, s.noseSlim, s.chin, s.mouth, s.full,
+            s.lipstick, s.blush, s.bodySlim, (double)s.enabled
+        };
+        bool paramsChanged = firstLog;
+        if (!firstLog) {
+            for (int i = 0; i < 16; ++i) if (std::abs(vals[i] - lastVals[i]) > 1e-6) { paramsChanged = true; break; }
+        }
+        for (int i = 0; i < 16; ++i) lastVals[i] = vals[i];
+        firstLog = false;
         static int logTick = 0;
-        if (++logTick == 1 || paramsChanged || (logTick % 240 == 0)) {
+        if (paramsChanged || (++logTick % 240 == 0)) {
             auto st = inst->processor->stats();
             char buf[512];
             std::snprintf(buf, sizeof(buf),
-                "[状态] t=%.2f enabled=%d 初始化=%d 人脸数=%d 使用LBF=%d "
+                "[状态] t=%.2f 初始化=%d 人脸数=%d 用LBF=%d "
                 "磨皮=%.2f 美白=%.2f 瘦脸=%.2f 大眼=%.2f 瘦鼻=%.2f "
-                "口红=%.2f 瘦身=%.2f 清晰度=%.2f",
-                (double)t, s.enabled ? 1 : 0, inst->processor->isReady() ? 1 : 0,
+                "下巴=%.2f 嘴=%.2f 丰盈=%.2f 口红=%.2f 腮红=%.2f 瘦身=%.2f 清晰度=%.2f",
+                (double)t, inst->processor->isReady() ? 1 : 0,
                 st.faceCount, st.usingLbf ? 1 : 0,
                 s.smooth, s.whiten, s.faceSlim, s.eyeBig, s.noseSlim,
-                s.lipstick, s.bodySlim, s.sharpen);
+                s.chin, s.mouth, s.full, s.lipstick, s.blush, s.bodySlim, s.sharpen);
             diagLog(buf);
         }
     }

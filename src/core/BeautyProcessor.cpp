@@ -8,6 +8,7 @@
 #include "algorithms/ImageUtils.h"
 
 #include <opencv2/imgproc.hpp>
+#include <cstdio>
 
 namespace dvbeauty {
 
@@ -58,7 +59,31 @@ bool BeautyProcessor::initialize(const std::string &lbfModel,
         return false;
     }
 
-    m_landmarker.loadModel(lbfModel);
+    // LBF 精确关键点模型：优先用调用方指定路径；否则自动在插件资源目录查找。
+    // 之前只在用户手动填写高级设置里的路径时才加载，留空就退化成几何平均脸
+    // 固定模板 —— 五官位置对不准真实人脸，瘦脸/大眼等形变自然没效果。
+    std::string model = lbfModel;
+    if (model.empty() && !resourceDir.empty()) {
+        const char *cands[] = {
+            "/../Resources/lbfmodel.yaml",
+            "/Resources/lbfmodel.yaml",
+            "/lbfmodel.yaml"
+        };
+        for (const char *suffix : cands) {
+            std::string p = resourceDir + suffix;
+            FILE *fp = std::fopen(p.c_str(), "rb");
+            if (fp) { std::fclose(fp); model = p; break; }
+        }
+    }
+    if (!model.empty()) {
+        if (m_landmarker.loadModel(model)) {
+            DV_LOG_INFO("LBF 关键点自动加载成功: " + model);
+        } else {
+            DV_LOG_WARN("LBF 模型加载失败，降级几何方案（五官会对不准）: " + model);
+        }
+    } else {
+        DV_LOG_WARN("未找到 LBF 模型，使用几何平均脸（五官位置为估计值）");
+    }
     m_initialized = true;
     DV_LOG_INFO("BeautyProcessor 初始化完成");
     return true;
@@ -123,36 +148,60 @@ void BeautyProcessor::process(cv::Mat &bgr, const BeautySettings &s) {
     }
     m_lastBodyCount = static_cast<int>(bodies.size());
 
-    // ---- 2. 逐人脸处理 ----
+    // ---- 2. 逐人脸处理（ROI 优化）----
+    // 关键：所有形变/磨皮/美妆只在人脸框附近的小 ROI 上进行，背景直通。
+    // 之前在每个形变原语里对整幅 1080p 图逐像素遍历 + 全图 remap（每次分配
+    // 两个 8MB map），瘦脸/大眼/瘦鼻/下巴/嘴/丰盈叠加可达 8 次 —— 每帧处理
+    // 上千万像素、瞬时内存上百 MB，导致严重卡顿直至崩溃。ROI 把计算量降低
+    // 一到两个数量级。
     for (const auto &face : faces) {
         if (!face.valid) continue;
         if (s.targetFace >= 0 && face.id != s.targetFace) continue;
 
-        const auto &lm = face.landmarks;
-        cv::Mat faceMask = ImageUtils::makeFaceMask(bgr, face.bbox, 0.25f);
+        // 人脸框外扩 45%，覆盖形变影响半径（瘦脸/大眼会外溢到框外）
+        const int pad = std::max(12, cvRound(std::max(face.bbox.width, face.bbox.height) * 0.45f));
+        cv::Rect roi(face.bbox.x - pad, face.bbox.y - pad,
+                     face.bbox.width + 2 * pad, face.bbox.height + 2 * pad);
+        roi &= cv::Rect(0, 0, bgr.cols, bgr.rows);  // 裁剪到图像内
+        if (roi.width < 16 || roi.height < 16) continue;
+
+        // 在 ROI 子图上操作（cv::Mat 共享内存，写回即生效）
+        cv::Mat patch = bgr(roi);
+
+        // 关键点平移到 ROI 局部坐标
+        std::vector<cv::Point2f> lm(face.landmarks.size());
+        for (size_t i = 0; i < face.landmarks.size(); ++i) {
+            lm[i] = face.landmarks[i] - cv::Point2f(static_cast<float>(roi.x),
+                                                     static_cast<float>(roi.y));
+        }
+
+        // ROI 内的人脸框（局部坐标），用于生成蒙版
+        cv::Rect localBox(face.bbox.x - roi.x, face.bbox.y - roi.y,
+                          face.bbox.width, face.bbox.height);
+        cv::Mat faceMask = ImageUtils::makeFaceMask(patch, localBox, 0.25f);
 
         // (a) 几何形变（先形变，再像素美颜，避免形变把磨皮结果拉伸）
         FaceWarpParams wp;
         wp.faceSlim = s.faceSlim; wp.eyeBig = s.eyeBig; wp.noseSlim = s.noseSlim;
         wp.chin = s.chin; wp.mouth = s.mouth; wp.full = s.full;
-        FaceWarp::apply(bgr, wp, lm);
+        FaceWarp::apply(patch, wp, lm);
 
         // (b) 核心美颜（磨皮 + 匀肤/美白/红润）
         if (s.smooth > 0.001) {
             SmoothParams sp;
             sp.strength = s.smooth;
             sp.detailKeep = 0.65;
-            bgr = SkinRetouch::smooth(bgr, sp, faceMask);
+            patch = SkinRetouch::smooth(patch, sp, faceMask);
         }
         if (s.whiten > 0.001 || s.ruddy > 0.001 || s.evenSkin > 0.001) {
             ToneParams tp;
             tp.whiten = s.whiten; tp.ruddy = s.ruddy; tp.even = s.evenSkin;
-            bgr = SkinRetouch::tuneTone(bgr, tp, faceMask);
+            patch = SkinRetouch::tuneTone(patch, tp, faceMask);
         }
 
         // (c) 祛法令纹
         if (s.deWrinkle > 0.001) {
-            bgr = SkinRetouch::removeNasolabial(bgr, s.deWrinkle, lm);
+            patch = SkinRetouch::removeNasolabial(patch, s.deWrinkle, lm);
         }
 
         // (d) 美妆
@@ -160,7 +209,10 @@ void BeautyProcessor::process(cv::Mat &bgr, const BeautySettings &s) {
         mp.lipstick = s.lipstick; mp.blush = s.blush; mp.contour = s.contour;
         mp.eyeShadow = s.eyeShadow; mp.eyebrow = s.eyebrow; mp.eyeliner = s.eyeliner;
         mp.pupil = s.pupil; mp.teeth = s.teeth;
-        Makeup::apply(bgr, mp, lm);
+        Makeup::apply(patch, mp, lm);
+
+        // patch 可能已被重新赋值（smooth/tuneTone 返回新 Mat），写回 ROI
+        if (patch.data != bgr(roi).data) patch.copyTo(bgr(roi));
     }
 
     // ---- 3. 美体（逐人体）----
