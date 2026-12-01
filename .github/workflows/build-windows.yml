@@ -20,6 +20,9 @@ jobs:
       - name: 安装 CMake
         uses: lukka/get-cmake@latest
 
+      - name: 激活 MSVC 编译环境
+        uses: ilammy/msvc-dev-cmd@v1
+
       - name: 用 conda-forge 安装 OpenCV
         id: opencv
         shell: pwsh
@@ -69,10 +72,11 @@ jobs:
           "OPENCV_DIR=$opencvDir" >> $env:GITHUB_ENV
           "CONDA_PREFIX=$prefix" >> $env:GITHUB_ENV
 
-      - name: CMake 配置
+      - name: CMake 配置（Ninja + 已激活的 MSVC 环境）
         shell: pwsh
         run: |
-          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
+          cmake -S . -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
             -DOpenCV_DIR="$env:OPENCV_DIR" `
             -DWB_BUILD_TESTS=OFF
 
