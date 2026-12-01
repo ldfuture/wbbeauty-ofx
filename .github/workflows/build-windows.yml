@@ -17,8 +17,8 @@ jobs:
       - name: 检出源码
         uses: actions/checkout@v4
 
-      - name: 安装 CMake
-        uses: lukka/get-cmake@latest
+      - name: 安装 CMake 3.28（OpenCV 4.10 的 CMake 配置不兼容 CMake 4.x）
+        uses: lukka/get-cmake@v3.28.3
 
       - name: 激活 MSVC 编译环境
         uses: ilammy/msvc-dev-cmd@v1
