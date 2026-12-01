@@ -72,18 +72,24 @@ jobs:
           # 诊断：列出 conda OpenCV 的库和头文件实际布局
           Write-Host "=== Library/lib 下的 opencv 库 ==="
           Get-ChildItem "$prefix\Library\lib" -Filter "opencv*.lib" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  LIB: $($_.Name)" }
-          Write-Host "=== Library/include/opencv4 是否存在 ==="
-          Write-Host "  include: $(Test-Path "$prefix\Library\include\opencv4")"
-          Write-Host "  include2: $(Test-Path "$prefix\Library\include\opencv")"
+          Write-Host "=== 头文件位置 ==="
+          Get-ChildItem "$prefix\Library\include" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  INCDIR: $($_.FullName)" }
+          $cvh = Get-ChildItem "$prefix\Library\include" -Filter "core.hpp" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($cvh) { Write-Host "  CORE_HPP: $($cvh.FullName)"; "OPENCV_INCLUDE=$($cvh.Directory.Parent.FullName)" >> $env:GITHUB_ENV }
+          "OPENCV_LIBDIR=$prefix\Library\lib" >> $env:GITHUB_ENV
           "OPENCV_DIR=$opencvDir" >> $env:GITHUB_ENV
           "CONDA_PREFIX=$prefix" >> $env:GITHUB_ENV
 
-      - name: CMake 配置（Ninja + 已激活的 MSVC 环境）
+      - name: CMake 配置（Ninja + 手动链接 conda OpenCV）
         shell: pwsh
         run: |
+          if (-not $env:OPENCV_INCLUDE) { throw "未探测到 OPENCV_INCLUDE" }
+          Write-Host "OPENCV_INCLUDE=$env:OPENCV_INCLUDE"
+          Write-Host "OPENCV_LIBDIR=$env:OPENCV_LIBDIR"
           cmake -S . -B build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
-            -DOpenCV_DIR="$env:OPENCV_DIR" `
+            "-DOPENCV_INCLUDE=$env:OPENCV_INCLUDE" `
+            "-DOPENCV_LIBDIR=$env:OPENCV_LIBDIR" `
             -DWB_BUILD_TESTS=OFF
 
       - name: 编译插件

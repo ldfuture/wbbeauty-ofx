@@ -12,18 +12,53 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 # ---------------------------------------------------------------------------
-# 查找 OpenCV（face 模块可选：官方预编译包通常不含 opencv_contrib 的 face）
+# 查找 OpenCV
+# 两种模式：
+#   1) 手动模式：传入 -DOPENCV_INCLUDE=<头目录> -DOPENCV_LIBDIR=<库目录>（conda 等场景）
+#   2) 标准模式：find_package(OpenCV)（官方安装包 / vcpkg）
+# face 模块可选（官方预编译包通常不含 opencv_contrib 的 face）
 # ---------------------------------------------------------------------------
-find_package(OpenCV 4 REQUIRED COMPONENTS core imgproc objdetect dnn)
-message(STATUS "OpenCV version: ${OpenCV_VERSION}")
-
-# 检测 face 模块是否存在，存在则启用 LBF 精确 68 点方案
-if(TARGET opencv_face OR opencv_face_FOUND)
-    set(WB_HAS_FACE TRUE)
-    message(STATUS "检测到 OpenCV face 模块 -> 启用 Facemark LBF 精确关键点")
+if(DEFINED OPENCV_INCLUDE AND DEFINED OPENCV_LIBDIR AND EXISTS "${OPENCV_LIBDIR}/opencv_core4100.lib")
+    set(WB_MANUAL_OPENCV TRUE)
+    set(OpenCV_INCLUDE_DIRS "${OPENCV_INCLUDE}")
+    # 收集本插件实际用到的模块库（4.10 版本后缀 4100，兼容其它版本用 GLOB）
+    file(GLOB _core_libs "${OPENCV_LIBDIR}/opencv_core*.lib")
+    file(GLOB _imgproc_libs "${OPENCV_LIBDIR}/opencv_imgproc*.lib")
+    file(GLOB _objdetect_libs "${OPENCV_LIBDIR}/opencv_objdetect*.lib")
+    file(GLOB _dnn_libs "${OPENCV_LIBDIR}/opencv_dnn*.lib")
+    file(GLOB _imgcodecs_libs "${OPENCV_LIBDIR}/opencv_imgcodecs*.lib")
+    set(OpenCV_LIBS ${_core_libs} ${_imgproc_libs} ${_objdetect_libs} ${_dnn_libs} ${_imgcodecs_libs})
+    # dnn 依赖的第三方库
+    file(GLOB _3rdparty "${OPENCV_LIBDIR}/libprotobuf*.lib" "${OPENCV_LIBDIR}/libtiff*.lib"
+                        "${OPENCV_LIBDIR}/libjpeg*.lib" "${OPENCV_LIBDIR}/libpng*.lib"
+                        "${OPENCV_LIBDIR}/libwebp*.lib" "${OPENCV_LIBDIR}/zlib*.lib"
+                        "${OPENCV_LIBDIR}/libzlib*.lib" "${OPENCV_LIBDIR}/quirc*.lib"
+                        "${OPENCV_LIBDIR}/libopenjp2*.lib" "${OPENCV_LIBDIR}/ittnotify*.lib")
+    list(APPEND OpenCV_LIBS ${_3rdparty})
+    list(REMOVE_DUPLICATES OpenCV_LIBS)
+    message(STATUS "OpenCV 手动模式: include=${OPENCV_INCLUDE}")
+    message(STATUS "OpenCV 库: ${OpenCV_LIBS}")
+    # face 模块（可选）
+    file(GLOB _face_libs "${OPENCV_LIBDIR}/opencv_face*.lib")
+    if(_face_libs)
+        set(WB_HAS_FACE TRUE)
+        list(APPEND OpenCV_LIBS ${_face_libs})
+        message(STATUS "检测到 opencv_face -> 启用 LBF 精确关键点")
+    else()
+        set(WB_HAS_FACE FALSE)
+        message(STATUS "未检测到 opencv_face -> 使用几何平均脸关键点")
+    endif()
 else()
-    set(WB_HAS_FACE FALSE)
-    message(STATUS "未检测到 OpenCV face 模块 -> 使用几何平均脸关键点（形变可用，精度中等）")
+    set(WB_MANUAL_OPENCV FALSE)
+    find_package(OpenCV 4 REQUIRED COMPONENTS core imgproc objdetect dnn)
+    message(STATUS "OpenCV version: ${OpenCV_VERSION}")
+    if(TARGET opencv_face OR opencv_face_FOUND)
+        set(WB_HAS_FACE TRUE)
+        message(STATUS "检测到 OpenCV face 模块 -> 启用 Facemark LBF 精确关键点")
+    else()
+        set(WB_HAS_FACE FALSE)
+        message(STATUS "未检测到 OpenCV face 模块 -> 使用几何平均脸关键点（形变可用，精度中等）")
+    endif()
 endif()
 
 # ---------------------------------------------------------------------------
@@ -86,7 +121,8 @@ target_include_directories(WBBeauty.ofx PRIVATE
 target_link_libraries(WBBeauty.ofx PRIVATE
     ${OpenCV_LIBS}
 )
-if(WB_HAS_FACE)
+if(WB_HAS_FACE AND NOT WB_MANUAL_OPENCV)
+    # 标准模式下 face 以 CMake target 形式提供；手动模式已放入 OpenCV_LIBS
     target_link_libraries(WBBeauty.ofx PRIVATE opencv_face)
 endif()
 
@@ -122,10 +158,16 @@ if(WB_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/src/algorithms
         ${OpenCV_INCLUDE_DIRS}
     )
-    # 测试程序额外需要 imgcodecs（读写示例图片）
-    target_link_libraries(beauty_test PRIVATE ${OpenCV_LIBS} opencv_imgcodecs)
+    # 测试程序额外需要 imgcodecs（读写示例图片）；手动模式已包含 imgcodecs
+    if(WB_MANUAL_OPENCV)
+        target_link_libraries(beauty_test PRIVATE ${OpenCV_LIBS})
+    else()
+        target_link_libraries(beauty_test PRIVATE ${OpenCV_LIBS} opencv_imgcodecs)
+    endif()
     if(WB_HAS_FACE)
-        target_link_libraries(beauty_test PRIVATE opencv_face)
+        if(NOT WB_MANUAL_OPENCV)
+            target_link_libraries(beauty_test PRIVATE opencv_face)
+        endif()
         target_compile_definitions(beauty_test PRIVATE WB_HAVE_OPENCV_FACE)
     endif()
 endif()
