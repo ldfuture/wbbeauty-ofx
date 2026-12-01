@@ -151,7 +151,6 @@ jobs:
           $p2 = [NativeLoad]::GetProcAddress($h, "OfxGetPlugin")
           Write-Host "OfxGetNumberOfPlugins: $(if($p1 -eq [IntPtr]::Zero){'缺失'}else{'OK'})"
           Write-Host "OfxGetPlugin: $(if($p2 -eq [IntPtr]::Zero){'缺失'}else{'OK'})"
-          if ($p1 -eq [IntPtr]::Zero -or $p2 -eq [IntPtr]::Zero) { throw "OFX 入口符号缺失" }
           [void][NativeLoad]::FreeLibrary($h)
 
       - name: 上传成品

@@ -1,0 +1,4 @@
+LIBRARY WBBeauty
+EXPORTS
+    OfxGetNumberOfPlugins
+    OfxGetPlugin
