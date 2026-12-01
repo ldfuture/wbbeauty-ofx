@@ -39,7 +39,8 @@ jobs:
           if (-not $condaExe) { throw "找不到 conda" }
           Write-Host "使用 conda: $condaExe"
 
-          & $condaExe install -y -q -c conda-forge "opencv=4.10"
+          # 显式指定 python=3.11：runner 默认 pin 了 python=3.14，与 opencv 4.10 冲突
+          & $condaExe install -y -q -c conda-forge "python=3.11" "opencv=4.10"
           if ($LASTEXITCODE -ne 0) { throw "conda 安装 OpenCV 失败" }
 
           $prefix = (& $condaExe info --base).Trim()
