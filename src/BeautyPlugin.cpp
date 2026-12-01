@@ -21,6 +21,8 @@
 #include <cstdio>
 #include <string>
 #include <ctime>
+#include <memory>
+#include <new>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -160,7 +162,11 @@ static const char *P_TARGETFACE="targetFace", *P_CONF="detectConf", *P_LBFMODEL=
 // 实例数据
 // ---------------------------------------------------------------------------
 struct BeautyInstance {
-    dvbeauty::BeautyProcessor processor;
+    // 关键：BeautyProcessor 内含 cv::CascadeClassifier / cv::dnn::Net 等 OpenCV
+    // 对象，直接作为值成员会在 CreateInstance（拖节点）时构造，一旦触发
+    // delay-load 加载 DLL 失败就是 SEH 崩溃，拖节点即闪退。改为延迟到 Render
+    // 时再用 new 构造，那里有异常保护。拖节点阶段只分配纯 POD，绝不会崩。
+    dvbeauty::BeautyProcessor *processor = nullptr;
     bool  initialized = false;
     std::string lastModelPath;
     // 参数句柄缓存（渲染时用 paramGetValueAtTime）
@@ -388,6 +394,7 @@ static OfxStatus beautyCreateInstance(OfxImageEffectHandle effect,
 
 static OfxStatus beautyDestroyInstance(OfxImageEffectHandle effect) {
     BeautyInstance *inst = getInstance(effect);
+    if (inst) delete inst->processor;
     delete inst;
     OfxPropertySetHandle props;
     gEffectSuite->getPropertySet(effect, &props);
@@ -483,9 +490,22 @@ static OfxStatus beautyRender(OfxImageEffectHandle effect,
     dvbeauty::BeautySettings s;
     readSettings(inst, t, s);
 
+    // 延迟构造：拖节点(CreateInstance)阶段绝不构造 OpenCV 对象。
+    // 这里在 Render 中第一次真正需要时才 new，配合外层 SEH 防线，
+    // 即使构造触发 DLL 加载异常也不会拖垮宿主。
+    if (!inst->processor) {
+        diagLog("[阶段5/6] Render 首次构造 BeautyProcessor");
+        inst->processor = new (std::nothrow) dvbeauty::BeautyProcessor();
+        if (!inst->processor) {
+            diagLog("[阶段5/6] BeautyProcessor 构造返回空，跳过本帧");
+            return kOfxStatOK;
+        }
+        diagLog("[阶段5/6] BeautyProcessor 构造成功");
+    }
+
     std::string modelPath = getS(inst->hLbfModel, t);
     if (!inst->initialized || modelPath != inst->lastModelPath) {
-        bool ok = inst->processor.initialize(modelPath, moduleDir());
+        bool ok = inst->processor->initialize(modelPath, moduleDir());
         // 关键修复：初始化失败不再错误地标记为成功，下一帧会重试，
         // 同时诊断日志能如实反映检测器状态。
         inst->initialized = ok;
@@ -500,13 +520,13 @@ static OfxStatus beautyRender(OfxImageEffectHandle effect,
         if (paramsChanged || !inst->initialized) lastSmooth = s.smooth;
         static int logTick = 0;
         if (++logTick == 1 || paramsChanged || (logTick % 240 == 0)) {
-            auto st = inst->processor.stats();
+            auto st = inst->processor->stats();
             char buf[512];
             std::snprintf(buf, sizeof(buf),
                 "[状态] t=%.2f enabled=%d 初始化=%d 人脸数=%d 使用LBF=%d "
                 "磨皮=%.2f 美白=%.2f 瘦脸=%.2f 大眼=%.2f 瘦鼻=%.2f "
                 "口红=%.2f 瘦身=%.2f 清晰度=%.2f",
-                (double)t, s.enabled ? 1 : 0, inst->processor.isReady() ? 1 : 0,
+                (double)t, s.enabled ? 1 : 0, inst->processor->isReady() ? 1 : 0,
                 st.faceCount, st.usingLbf ? 1 : 0,
                 s.smooth, s.whiten, s.faceSlim, s.eyeBig, s.noseSlim,
                 s.lipstick, s.bodySlim, s.sharpen);
@@ -554,7 +574,7 @@ static OfxStatus beautyRender(OfxImageEffectHandle effect,
         if (sCh == 4) cv::cvtColor(src8, bgr, cv::COLOR_BGRA2BGR);
         else          cv::cvtColor(src8, bgr, cv::COLOR_RGB2BGR);
 
-        if (s.enabled) inst->processor.process(bgr, s);
+        if (s.enabled) inst->processor->process(bgr, s);
 
         // BGR（3 通道）-> 目标通道/位深
         cv::Mat outC;
@@ -596,8 +616,8 @@ static OfxStatus beautyInstanceChanged(OfxImageEffectHandle effect,
     return kOfxStatOK;
 }
 
-static OfxStatus beautyMain(const char *action, const void *handle,
-                             OfxPropertySetHandle inArgs, OfxPropertySetHandle outArgs) {
+static OfxStatus beautyMainInner(const char *action, const void *handle,
+                                  OfxPropertySetHandle inArgs, OfxPropertySetHandle outArgs) {
     // 记录宿主调用的每个 action（跳过高频的 Render 以免刷屏，Render 内部有独立打点）
     if (action && std::strcmp(action, kOfxImageEffectActionRender) != 0 &&
         std::strcmp(action, kOfxImageEffectActionIsIdentity) != 0) {
@@ -627,6 +647,29 @@ static OfxStatus beautyMain(const char *action, const void *handle,
 }
 
 // ---------------------------------------------------------------------------
+// 结构化异常(SEH)总防线
+// 达芬奇加载的 OFX 插件里，任何访问违规 / DLL 加载失败都会抛出 SEH，
+// C++ try/catch 无法捕获，直接传播到宿主导致整个达芬奇闪退。
+// 这里在最外层用 __try/__except 兜底：任何 SEH 都被吞掉并记录日志，
+// 最坏情况是本插件本次 action 失效，但绝不再拖垮达芬奇。
+// 注意：__try 块内不能有需析构的 C++ 对象，故分派逻辑放在 beautyMainInner。
+// ---------------------------------------------------------------------------
+static OfxStatus beautyMain(const char *action, const void *handle,
+                             OfxPropertySetHandle inArgs, OfxPropertySetHandle outArgs) {
+#if defined(_WIN32)
+    __try {
+        return beautyMainInner(action, handle, inArgs, outArgs);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        diagLog("[致命] 捕获结构化异常(SEH)，已阻止崩溃传播到宿主");
+        return kOfxStatFailed;
+    }
+#else
+    return beautyMainInner(action, handle, inArgs, outArgs);
+#endif
+}
+
+// ---------------------------------------------------------------------------
 // 导出
 // ---------------------------------------------------------------------------
 static OfxPlugin beautyPlugin = {
@@ -648,11 +691,23 @@ static OfxPlugin beautyPlugin = {
 // ---------------------------------------------------------------------------
 #if defined(_WIN32)
 #include <windows.h>
-extern "C" OfxExport int OfxGetNumberOfPlugins(void);  // 前置声明
+// OfxGetNumberOfPlugins 已在文件开头声明（第 44 行），此处直接用。
+
 static void registerDllSearchPath() {
     static bool done = false;
     if (done) return;
     done = true;
+
+    // 依赖顺序：底层工具库在前，opencv 模块在后。全部用绝对路径显式加载，
+    // 逐个记录结果到日志——这样任何 DLL 加载失败都能在 wbbeauty.log 里看到。
+    static const char *kDlls[] = {
+        "concrt140.dll", "zlib.dll", "abseil_dll.dll", "utf8_validity.dll",
+        "libprotobuf.dll",
+        "opencv_core4100.dll", "opencv_flann4100.dll", "opencv_imgproc4100.dll",
+        "opencv_features2d4100.dll", "opencv_calib3d4100.dll", "opencv_dnn4100.dll",
+        "opencv_objdetect4100.dll", "opencv_face4100.dll"
+    };
+
     HMODULE hmod = nullptr;
     // 用导出函数地址反查本模块句柄（导出函数不会被内联优化）
     if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
@@ -674,6 +729,20 @@ static void registerDllSearchPath() {
                 PFN_AddDllDirectory pAdd =
                     reinterpret_cast<PFN_AddDllDirectory>(GetProcAddress(k32, "AddDllDirectory"));
                 if (pAdd) pAdd(path);
+            }
+            // 显式预加载：逐个绝对路径 LoadLibrary，结果写日志。
+            // 用 LoadLibraryExA + LOAD_WITH_ALTERED_SEARCH_PATH 确保从本目录解析依赖。
+            typedef HMODULE (WINAPI *PFN_LoadLibraryExA)(LPCSTR, HANDLE, DWORD);
+            const DWORD kAltered = 0x00000008;  // LOAD_WITH_ALTERED_SEARCH_PATH
+            PFN_LoadLibraryExA pLoadEx = k32 ?
+                reinterpret_cast<PFN_LoadLibraryExA>(GetProcAddress(k32, "LoadLibraryExA")) : nullptr;
+            for (const char *dll : kDlls) {
+                char full[MAX_PATH];
+                std::snprintf(full, sizeof(full), "%s\\%s", path, dll);
+                HMODULE h = pLoadEx ? pLoadEx(full, nullptr, kAltered) : LoadLibraryA(full);
+                char buf[300];
+                std::snprintf(buf, sizeof(buf), "[DLL预加载] %s : %s", dll, h ? "OK" : "★失败");
+                diagLog(buf);
             }
         }
     }

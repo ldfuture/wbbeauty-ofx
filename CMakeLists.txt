@@ -139,6 +139,12 @@ elseif(WIN32)
         _CRT_SECURE_NO_WARNINGS
         NOMINMAX
     )
+    # /EHa：启用异步异常处理模型，使 __try/__except 能捕获结构化异常(SEH)，
+    # 且与 C++ try/catch 共存。没有它，OpenCV 构造触发的访问违规会直接
+    # 传播到宿主达芬奇导致闪退。
+    if(MSVC)
+        target_compile_options(WBBeauty.ofx PRIVATE /EHa)
+    endif()
     # 关键：delay-load 所有 OpenCV DLL。
     # 达芬奇加载 .ofx 时不会把 .ofx 所在目录加入 DLL 搜索路径，
     # 若静态链接，依赖 DLL 在 OfxGetNumberOfPlugins 执行前就被解析 -> 加载失败。
