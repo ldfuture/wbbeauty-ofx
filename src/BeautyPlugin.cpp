@@ -21,6 +21,10 @@
 #include <cstdio>
 #include <string>
 
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
 // ---------------------------------------------------------------------------
 // Host suites
 // ---------------------------------------------------------------------------
@@ -29,6 +33,51 @@ static OfxImageEffectSuiteV1 *gEffectSuite  = nullptr;
 static OfxPropertySuiteV1    *gPropSuite    = nullptr;
 static OfxParameterSuiteV1   *gParamSuite   = nullptr;
 static OfxMessageSuiteV1     *gMessageSuite = nullptr;
+
+extern "C" int OfxGetNumberOfPlugins(void);  // 前置声明（用于反查模块句柄；导出属性在定义处）
+
+// 返回本插件 .ofx 所在目录（UTF-8）。用于定位随插件分发的 Haar 级联文件
+// 以及写诊断日志。Windows 上用导出函数地址反查模块句柄，最可靠。
+static std::string moduleDir() {
+#if defined(_WIN32)
+    HMODULE hmod = nullptr;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(&OfxGetNumberOfPlugins), &hmod) && hmod) {
+        char path[MAX_PATH] = {0};
+        DWORD n = GetModuleFileNameA(hmod, path, MAX_PATH);
+        if (n > 0 && n < MAX_PATH) {
+            for (int i = (int)n - 1; i >= 0; --i) {
+                if (path[i] == '\\' || path[i] == '/') { path[i] = '\0'; break; }
+            }
+            return std::string(path);
+        }
+    }
+#endif
+    return std::string();
+}
+
+// 诊断日志：Windows 版达芬奇没有控制台，stderr 不可见，因此同时写文件。
+// 文件放在 .ofx 同目录（该目录通常可写；不可写时静默降级为仅 stderr）。
+static void diagLog(const std::string &msg) {
+    std::fprintf(stderr, "[WBBeauty] %s\n", msg.c_str());
+#if defined(_WIN32)
+    static std::string logPath;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        std::string dir = moduleDir();
+        if (!dir.empty()) logPath = dir + "\\wbbeauty.log";
+    }
+    if (!logPath.empty()) {
+        FILE *f = std::fopen(logPath.c_str(), "a");
+        if (f) {
+            std::fprintf(f, "%s\n", msg.c_str());
+            std::fclose(f);
+        }
+    }
+#endif
+}
 
 static OfxStatus fetchSuites() {
     gEffectSuite  = static_cast<OfxImageEffectSuiteV1*>(
@@ -46,9 +95,7 @@ static OfxStatus fetchSuites() {
 static void beautySetHost(OfxHost *host) {
     gHost = host;
     dvbeauty::Logger::instance().setSink(
-        [](dvbeauty::Logger::Level, const std::string &msg) {
-            std::fprintf(stderr, "[WBBeauty] %s\n", msg.c_str());
-        });
+        [](dvbeauty::Logger::Level, const std::string &msg) { diagLog(msg); });
 }
 
 // ---------------------------------------------------------------------------
@@ -372,9 +419,33 @@ static OfxStatus beautyRender(OfxImageEffectHandle effect,
 
     std::string modelPath = getS(inst->hLbfModel, t);
     if (!inst->initialized || modelPath != inst->lastModelPath) {
-        inst->processor.initialize(modelPath);
-        inst->initialized = true;
-        inst->lastModelPath = modelPath;
+        bool ok = inst->processor.initialize(modelPath, moduleDir());
+        // 关键修复：初始化失败不再错误地标记为成功，下一帧会重试，
+        // 同时诊断日志能如实反映检测器状态。
+        inst->initialized = ok;
+        if (ok) inst->lastModelPath = modelPath;
+    }
+
+    // 诊断日志（每帧记录一次关键状态，便于验证参数是否生效）。
+    // 通过检测置信度参数的变化确保日志在调参时被刷新。
+    {
+        static double lastSmooth = -1;
+        bool paramsChanged = (std::abs(s.smooth - lastSmooth) > 1e-6);
+        if (paramsChanged || !inst->initialized) lastSmooth = s.smooth;
+        static int logTick = 0;
+        if (++logTick == 1 || paramsChanged || (logTick % 240 == 0)) {
+            auto st = inst->processor.stats();
+            char buf[512];
+            std::snprintf(buf, sizeof(buf),
+                "[状态] t=%.2f enabled=%d 初始化=%d 人脸数=%d 使用LBF=%d "
+                "磨皮=%.2f 美白=%.2f 瘦脸=%.2f 大眼=%.2f 瘦鼻=%.2f "
+                "口红=%.2f 瘦身=%.2f 清晰度=%.2f",
+                (double)t, s.enabled ? 1 : 0, inst->processor.isReady() ? 1 : 0,
+                st.faceCount, st.usingLbf ? 1 : 0,
+                s.smooth, s.whiten, s.faceSlim, s.eyeBig, s.noseSlim,
+                s.lipstick, s.bodySlim, s.sharpen);
+            diagLog(buf);
+        }
     }
 
     // 剪辑句柄

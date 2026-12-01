@@ -70,6 +70,8 @@ struct BeautySettings {
                contour > 0.001 || eyeShadow > 0.001 || eyebrow > 0.001 ||
                eyeliner > 0.001 || pupil > 0.001 || teeth > 0.001;
     }
+    // 全局锐化不依赖人脸/人体，单独启用时也必须进入处理流程。
+    bool needsGlobal() const { return sharpen > 0.001; }
 };
 
 } // namespace dvbeauty

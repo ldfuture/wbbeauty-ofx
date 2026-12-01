@@ -15,7 +15,7 @@ namespace {
 // 判断某个参数是否为「中性」（无需处理）
 bool isNeutral(const BeautySettings &s) {
     if (!s.enabled) return true;
-    if (!s.needsFace() && !s.needsBody()) return true;
+    if (!s.needsFace() && !s.needsBody() && !s.needsGlobal()) return true;
     return false;
 }
 } // anonymous
@@ -23,13 +23,41 @@ bool isNeutral(const BeautySettings &s) {
 BeautyProcessor::BeautyProcessor() = default;
 BeautyProcessor::~BeautyProcessor() = default;
 
-bool BeautyProcessor::initialize(const std::string &lbfModel) {
-    if (m_initialized) return true;
+bool BeautyProcessor::initialize(const std::string &lbfModel,
+                                 const std::string &resourceDir) {
+    if (m_initialized && m_faceDetector.isReady()) return true;
 
-    if (!m_faceDetector.init(FaceDetector::Backend::Haar)) {
-        DV_LOG_ERROR("人脸检测器初始化失败");
+    // 依次尝试多个候选路径定位 Haar 级联文件。Windows 上插件层会传入
+    // .ofx 所在目录（Win64），级联文件就放在同目录；同时兼容 bundle 的
+    // Contents/Resources 目录以及当前工作目录。全部失败才判定初始化失败。
+    std::vector<std::string> candidates;
+    const char *fname = "haarcascade_frontalface_default.xml";
+    // 插件自带目录优先（Windows 上由 OFX 层传入），最可靠
+    if (!resourceDir.empty()) {
+        candidates.push_back(resourceDir + "/" + fname);
+        candidates.push_back(resourceDir + "/../Resources/" + fname);
+        candidates.push_back(resourceDir + "/Resources/" + fname);
+    }
+#ifdef __linux__
+    candidates.push_back("/usr/share/opencv4/haarcascades/" + std::string(fname));
+    candidates.push_back("/usr/share/opencv/haarcascades/" + std::string(fname));
+#endif
+    candidates.push_back(fname);  // 相对当前工作目录（最后兜底）
+
+    bool haarOk = false;
+    for (const auto &p : candidates) {
+        if (m_faceDetector.init(FaceDetector::Backend::Haar, p)) {
+            haarOk = true;
+            DV_LOG_INFO("Haar 级联加载成功: " + p);
+            break;
+        }
+    }
+    if (!haarOk) {
+        DV_LOG_ERROR("人脸检测器初始化失败：找不到 haarcascade_frontalface_default.xml，"
+                     "已尝试插件目录/Resources/当前目录");
         return false;
     }
+
     m_landmarker.loadModel(lbfModel);
     m_initialized = true;
     DV_LOG_INFO("BeautyProcessor 初始化完成");
@@ -43,11 +71,21 @@ void BeautyProcessor::reset() {
 BeautyProcessor::Stats BeautyProcessor::stats() const {
     Stats st;
     st.usingLbf = m_landmarker.usingLbf();
+    st.faceCount = m_lastFaceCount;
+    st.bodyCount = m_lastBodyCount;
     return st;
 }
 
 void BeautyProcessor::process(cv::Mat &bgr, const BeautySettings &s) {
-    if (!m_initialized || isNeutral(s) || bgr.empty()) return;
+    if (isNeutral(s) || bgr.empty()) return;
+
+    // 全局锐化不依赖人脸检测器，即使检测器未就绪也应生效。
+    // 只有需要人脸/人体的处理才要求 m_initialized。
+    const bool needFaceOrBody = s.needsFace() || s.needsBody();
+    if (needFaceOrBody && !m_initialized) {
+        DV_LOG_WARN("检测到美颜参数变化，但人脸检测器未就绪，跳过了人脸相关处理");
+        return;
+    }
 
     std::vector<TrackedFace> faces;
     std::vector<TrackedBody> bodies;
@@ -63,6 +101,7 @@ void BeautyProcessor::process(cv::Mat &bgr, const BeautySettings &s) {
         m_landmarker.detect(bgr, rects, lms);
         faces = m_faceTracker.update(dets, lms);
     }
+    m_lastFaceCount = static_cast<int>(faces.size());
 
     if (s.needsBody()) {
         if (!m_bodyInitAttempted) {
@@ -71,6 +110,7 @@ void BeautyProcessor::process(cv::Mat &bgr, const BeautySettings &s) {
         }
         bodies = m_bodyDetector.detect(bgr);
     }
+    m_lastBodyCount = static_cast<int>(bodies.size());
 
     // ---- 2. 逐人脸处理 ----
     for (const auto &face : faces) {

@@ -105,6 +105,12 @@ jobs:
           $out = "artifact"
           New-Item -ItemType Directory -Force -Path $out | Out-Null
           Copy-Item $ofx.FullName "$out\WBBeauty.ofx"
+          # 关键：Haar 人脸级联文件必须与 .ofx 放在同一目录。
+          # 缺失它会导致检测器初始化失败，进而所有美颜参数无反应。
+          $haar = "models\haarcascade_frontalface_default.xml"
+          if (-not (Test-Path $haar)) { throw "缺少 Haar 级联文件: $haar" }
+          Copy-Item $haar "$out\haarcascade_frontalface_default.xml"
+          Write-Host "已打包 Haar 级联文件 ($((Get-Item $haar).Length) bytes)"
           # 复制 conda Library/bin 下的全部 DLL（opencv_* + abseil + protobuf + zlib + ...）
           # 关键：libprotobuf.dll 依赖 abseil_dll.dll / utf8_validity.dll，缺一即加载失败
           $bin = "$env:CONDA_PREFIX\Library\bin"

@@ -21,7 +21,9 @@ public:
     ~BeautyProcessor();
 
     // 初始化检测器与模型。lbfModel 为空则用几何关键点方案。
-    bool initialize(const std::string &lbfModel = "");
+    // resourceDir 为插件所在目录，用于定位 haarcascade_frontalface_default.xml。
+    bool initialize(const std::string &lbfModel = "",
+                    const std::string &resourceDir = "");
 
     // 处理一帧。bgr 为 BGR 8U 三通道图像，就地修改。
     void process(cv::Mat &bgr, const BeautySettings &s);
@@ -37,6 +39,9 @@ public:
     };
     Stats stats() const;
 
+    // 是否检测器已就绪（供宿主诊断日志使用）
+    bool isReady() const { return m_initialized && m_faceDetector.isReady(); }
+
 private:
     FaceDetector   m_faceDetector;
     FaceLandmarker m_landmarker;
@@ -44,6 +49,8 @@ private:
     BodyDetector   m_bodyDetector;
     bool m_initialized = false;
     bool m_bodyInitAttempted = false;
+    int  m_lastFaceCount = 0;
+    int  m_lastBodyCount = 0;
 };
 
 } // namespace dvbeauty

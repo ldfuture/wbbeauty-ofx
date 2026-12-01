@@ -13,9 +13,12 @@ bool FaceDetector::init(Backend backend, const std::string &modelConfig,
                         const std::string &modelWeights) {
     m_backend = backend;
     if (backend == Backend::Haar) {
+        // 级联文件路径必须由调用方（OFX 插件层）传入绝对路径，指向插件目录内的
+        // haarcascade_frontalface_default.xml。绝不写死 Linux 路径 —— Windows 上
+        // 该路径不存在，会导致检测器初始化失败，进而所有美颜参数都不生效。
+        // modelConfig 为空时退化为当前目录下的常见文件名，作为最后兜底。
         return initHaar(modelConfig.empty() ?
-            std::string("/usr/share/opencv4/haarcascades/haarcascade_frontalface_default.xml")
-            : modelConfig);
+            std::string("haarcascade_frontalface_default.xml") : modelConfig);
     }
     return initDnn(modelConfig, modelWeights);
 }
