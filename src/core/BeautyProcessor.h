@@ -1,0 +1,49 @@
+#pragma once
+
+// ============================================================================
+// BeautyProcessor.h - 美颜处理总控
+// 串联：人脸/人体检测 -> 关键点跟踪 -> 形变 -> 像素美颜 -> 美妆 -> 美体。
+// 插件实例独占一个 Processor，保持跟踪器状态跨帧连续。
+// ============================================================================
+
+#include "BeautyTypes.h"
+#include "FaceDetector.h"
+#include "FaceLandmarker.h"
+#include "FaceTracker.h"
+#include "BodyDetector.h"
+#include "../BeautySettings.h"
+
+namespace dvbeauty {
+
+class BeautyProcessor {
+public:
+    BeautyProcessor();
+    ~BeautyProcessor();
+
+    // 初始化检测器与模型。lbfModel 为空则用几何关键点方案。
+    bool initialize(const std::string &lbfModel = "");
+
+    // 处理一帧。bgr 为 BGR 8U 三通道图像，就地修改。
+    void process(cv::Mat &bgr, const BeautySettings &s);
+
+    // 重置跟踪状态（时间线跳转时调用）
+    void reset();
+
+    // 统计信息（用于调试面板）
+    struct Stats {
+        int  faceCount = 0;
+        int  bodyCount = 0;
+        bool usingLbf = false;
+    };
+    Stats stats() const;
+
+private:
+    FaceDetector   m_faceDetector;
+    FaceLandmarker m_landmarker;
+    FaceTracker    m_faceTracker;
+    BodyDetector   m_bodyDetector;
+    bool m_initialized = false;
+    bool m_bodyInitAttempted = false;
+};
+
+} // namespace dvbeauty

@@ -1,0 +1,53 @@
+=====================================================================
+ WB Beauty - Windows 版构建说明
+=====================================================================
+
+【为什么不是直接给你 .dll？】
+OFX 达芬奇插件是平台原生的：Windows 需要 .dll（改扩展名为 .ofx）。
+本次开发在 Linux 沙箱完成，无法在这里产出 Windows 二进制。
+本目录提供一键脚本，在你自己的 Windows 电脑上一条命令即可编译出成品。
+
+【前置条件（只需一次）】
+1. DaVinci Resolve Studio（付费版，免费版不加载任何第三方 OFX 插件）
+2. Visual Studio 2019 或 2022，安装时勾选「使用 C++ 的桌面开发」
+   下载：https://visualstudio.microsoft.com/zh-hans/downloads/
+3. CMake，安装时勾选「Add CMake to the system PATH」
+   下载：https://cmake.org/download/
+
+【一键编译 + 安装（3 步）】
+1. 把整个 DaVinciBeauty 工程文件夹复制到你的 Windows 电脑（例如 D:\DaVinciBeauty）
+2. 在工程根目录按住 Shift + 右键 ->「在此处打开 PowerShell 窗口」
+3. 输入：  .\build_windows.ps1   然后回车
+
+脚本会自动：
+  ① 下载 OpenCV 4.10.0 预编译包（约 174MB）
+  ② 用 CMake + Visual Studio 编译出 WBBeauty.ofx
+  ③ 自动安装到达芬奇 OFX 插件目录
+  ④ 提示重启达芬奇
+
+若脚本因权限无法写入系统目录（未以管理员运行），它会把 .ofx 放到
+工程 output\ 目录，你手动复制到下面路径即可（需管理员权限）：
+  C:\Program Files (x86)\Common Files\OFX\Plugins\
+
+【使用】
+重启 DaVinci Resolve Studio -> 调色页 -> Open FX -> 滤镜 -> 搜索「WB Beauty」
+25 项参数分 5 组，全部支持关键帧。
+
+【关键点精度说明】
+默认一键脚本使用「几何平均脸」关键点方案：瘦脸/大眼/瘦鼻等形变、磨皮、
+美妆全部可用，形变精度中等。
+如需 LBF 精确 68 点（形变更贴合），需自行编译带 face 模块的 opencv_contrib，
+或在脚本中把 OpenCV 换成自编译版本，步骤见 docs/BUILD.md。
+工程 models\lbfmodel.yaml 是 68 点模型，可配合精确方案使用。
+
+【常见问题】
+Q: 达芬奇里找不到插件？
+A: 确认是 Studio 版；确认 .ofx 在 OFX\Plugins 目录下；完全退出达芬奇后重启。
+
+Q: 编译报「找不到 OpenCV」？
+A: 确认 OpenCV 解压到了 third_party\opencv\opencv\build，
+   或手动给 cmake 传 -DOpenCV_DIR=你的OpenCV\build 路径。
+
+Q: PowerShell 提示脚本被禁止运行？
+A: 执行：  Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+   然后再运行 .\build_windows.ps1

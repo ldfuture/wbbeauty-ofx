@@ -1,0 +1,489 @@
+// ============================================================================
+// BeautyPlugin.cpp - 达芬奇美颜插件 OFX 主入口（OpenFX 1.4 / ASWF 官方 API）
+// 实现完整生命周期：Load / Describe / DescribeInContext / CreateInstance /
+// Render / Destroy。参数面板与「剪映专业版 美颜美体」对齐，分组展示。
+// API 用法参照 AcademySoftwareFoundation/openfx Examples/Basic/basic.cpp。
+// ============================================================================
+
+#include "ofx/ofxCore.h"
+#include "ofx/ofxImageEffect.h"
+#include "ofx/ofxParam.h"
+#include "ofx/ofxProperty.h"
+
+#include "BeautySettings.h"
+#include "core/BeautyProcessor.h"
+#include "core/Logger.h"
+
+#include <opencv2/core.hpp>
+#include <opencv2/imgproc.hpp>
+
+#include <cstring>
+#include <cstdio>
+#include <string>
+
+// ---------------------------------------------------------------------------
+// Host suites
+// ---------------------------------------------------------------------------
+static OfxHost               *gHost         = nullptr;
+static OfxImageEffectSuiteV1 *gEffectSuite  = nullptr;
+static OfxPropertySuiteV1    *gPropSuite    = nullptr;
+static OfxParameterSuiteV1   *gParamSuite   = nullptr;
+static OfxMessageSuiteV1     *gMessageSuite = nullptr;
+
+static OfxStatus fetchSuites() {
+    gEffectSuite  = static_cast<OfxImageEffectSuiteV1*>(
+        const_cast<void*>(gHost->fetchSuite(gHost->host, kOfxImageEffectSuite, 1)));
+    gPropSuite    = static_cast<OfxPropertySuiteV1*>(
+        const_cast<void*>(gHost->fetchSuite(gHost->host, kOfxPropertySuite, 1)));
+    gParamSuite   = static_cast<OfxParameterSuiteV1*>(
+        const_cast<void*>(gHost->fetchSuite(gHost->host, kOfxParameterSuite, 1)));
+    gMessageSuite = static_cast<OfxMessageSuiteV1*>(
+        const_cast<void*>(gHost->fetchSuite(gHost->host, kOfxMessageSuite, 1)));
+    if (!gEffectSuite || !gPropSuite || !gParamSuite) return kOfxStatErrMissingHostFeature;
+    return kOfxStatOK;
+}
+
+static void beautySetHost(OfxHost *host) {
+    gHost = host;
+    dvbeauty::Logger::instance().setSink(
+        [](dvbeauty::Logger::Level, const std::string &msg) {
+            std::fprintf(stderr, "[WBBeauty] %s\n", msg.c_str());
+        });
+}
+
+// ---------------------------------------------------------------------------
+// 插件标识
+// ---------------------------------------------------------------------------
+static const char *PLUGIN_IDENTIFIER = "com.workbuddy.davinci.beauty";
+static const char *PLUGIN_LABEL      = "WB Beauty 剪映式美颜";
+#define PLUGIN_VERSION_MAJOR 1
+#define PLUGIN_VERSION_MINOR 0
+
+// ---------------------------------------------------------------------------
+// 参数名
+// ---------------------------------------------------------------------------
+static const char *P_ENABLE="enable", *P_SMOOTH="smooth", *P_WHITEN="whiten";
+static const char *P_RUDDY="ruddy", *P_EVEN="evenSkin", *P_WRINKLE="deWrinkle";
+static const char *P_SHARPEN="sharpen", *P_FACESLIM="faceSlim", *P_EYEBIG="eyeBig";
+static const char *P_NOSLESLIM="noseSlim", *P_CHIN="chin", *P_MOUTH="mouth";
+static const char *P_FULL="full", *P_LIPSTICK="lipstick", *P_BLUSH="blush";
+static const char *P_CONTOUR="contour", *P_EYESHADOW="eyeShadow", *P_EYEBROW="eyebrow";
+static const char *P_EYELINER="eyeliner", *P_PUPIL="pupil", *P_TEETH="teeth";
+static const char *P_BODYSLIM="bodySlim", *P_WAIST="waist", *P_LEGS="longLegs";
+static const char *P_HEAD="smallHead", *P_SHOULDER="shoulder";
+static const char *P_TARGETFACE="targetFace", *P_CONF="detectConf", *P_LBFMODEL="lbfModel";
+
+// ---------------------------------------------------------------------------
+// 实例数据
+// ---------------------------------------------------------------------------
+struct BeautyInstance {
+    dvbeauty::BeautyProcessor processor;
+    bool  initialized = false;
+    std::string lastModelPath;
+    // 参数句柄缓存（渲染时用 paramGetValueAtTime）
+    OfxParamHandle hSmooth, hWhiten, hRuddy, hEven, hWrinkle, hSharpen;
+    OfxParamHandle hFaceSlim, hEyeBig, hNoseSlim, hChin, hMouth, hFull;
+    OfxParamHandle hLipstick, hBlush, hContour, hEyeShadow, hEyebrow, hEyeliner, hPupil, hTeeth;
+    OfxParamHandle hBodySlim, hWaist, hLegs, hHead, hShoulder;
+    OfxParamHandle hTargetFace, hConf, hLbfModel, hEnable;
+};
+
+static BeautyInstance* getInstance(OfxImageEffectHandle effect) {
+    OfxPropertySetHandle props;
+    gEffectSuite->getPropertySet(effect, &props);
+    BeautyInstance *inst = nullptr;
+    gPropSuite->propGetPointer(props, kOfxPropInstanceData, 0,
+                               reinterpret_cast<void**>(&inst));
+    return inst;
+}
+
+// ---------------------------------------------------------------------------
+// 参数定义辅助
+// ---------------------------------------------------------------------------
+static void setLabel(OfxPropertySetHandle props, const char *label, const char *hint) {
+    gPropSuite->propSetString(props, kOfxPropLabel, 0, label);
+    if (hint) gPropSuite->propSetString(props, kOfxParamPropHint, 0, hint);
+}
+
+static void defineDouble(OfxParamSetHandle params, const char *name, const char *label,
+                         const char *hint, double def, double min, double max,
+                         const char *group = nullptr) {
+    OfxPropertySetHandle props;
+    gParamSuite->paramDefine(params, kOfxParamTypeDouble, name, &props);
+    setLabel(props, label, hint);
+    gPropSuite->propSetDouble(props, kOfxParamPropDefault, 0, def);
+    gPropSuite->propSetDouble(props, kOfxParamPropMin, 0, min);
+    gPropSuite->propSetDouble(props, kOfxParamPropMax, 0, max);
+    gPropSuite->propSetDouble(props, kOfxParamPropDisplayMin, 0, min);
+    gPropSuite->propSetDouble(props, kOfxParamPropDisplayMax, 0, max);
+    if (group) gPropSuite->propSetString(props, kOfxParamPropParent, 0, group);
+}
+
+static void defineGroup(OfxParamSetHandle params, const char *name, const char *label) {
+    OfxPropertySetHandle props;
+    gParamSuite->paramDefine(params, kOfxParamTypeGroup, name, &props);
+    setLabel(props, label, nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// Load / Unload
+// ---------------------------------------------------------------------------
+static OfxStatus beautyLoad(void) {
+    DV_LOG_INFO("WB Beauty 插件已加载");
+    return kOfxStatOK;
+}
+static OfxStatus beautyUnload(void) { return kOfxStatOK; }
+
+// ---------------------------------------------------------------------------
+// Describe
+// ---------------------------------------------------------------------------
+static OfxStatus beautyDescribe(OfxImageEffectHandle effect) {
+    OfxStatus st = fetchSuites();
+    if (st != kOfxStatOK) return st;
+
+    OfxPropertySetHandle props;
+    gEffectSuite->getPropertySet(effect, &props);
+
+    gPropSuite->propSetString(props, kOfxPropLabel, 0, PLUGIN_LABEL);
+    gPropSuite->propSetString(props, kOfxPropShortLabel, 0, "WB Beauty");
+    gPropSuite->propSetString(props, kOfxPropLongLabel, 0, "WorkBuddy 剪映式美颜插件");
+    gPropSuite->propSetString(props, kOfxImageEffectPluginPropGrouping, 0, "Beauty");
+
+    const char *contexts[] = { kOfxImageEffectContextFilter, kOfxImageEffectContextGeneral };
+    gPropSuite->propSetStringN(props, kOfxImageEffectPropSupportedContexts, 2, contexts);
+
+    // 支持多位深
+    gPropSuite->propSetInt(props, kOfxImageEffectPropSupportsMultipleClipDepths, 0, 1);
+    gPropSuite->propSetString(props, kOfxImageEffectPropSupportedPixelDepths, 0, kOfxBitDepthByte);
+    gPropSuite->propSetString(props, kOfxImageEffectPropSupportedPixelDepths, 1, kOfxBitDepthFloat);
+    gPropSuite->propSetString(props, kOfxImageEffectPropSupportsMultiResolution, 0, "1");
+    gPropSuite->propSetString(props, kOfxImageEffectPropSupportsTiles, 0, "1");
+
+    return kOfxStatOK;
+}
+
+// ---------------------------------------------------------------------------
+// DescribeInContext
+// ---------------------------------------------------------------------------
+static OfxStatus beautyDescribeInContext(OfxImageEffectHandle effect,
+                                          OfxPropertySetHandle /*inArgs*/) {
+    OfxPropertySetHandle props;
+
+    // 输出剪辑
+    gEffectSuite->clipDefine(effect, kOfxImageEffectOutputClipName, &props);
+    gPropSuite->propSetString(props, kOfxImageEffectPropSupportedComponents, 0, kOfxImageComponentRGBA);
+    gPropSuite->propSetString(props, kOfxImageEffectPropSupportedComponents, 1, kOfxImageComponentRGB);
+    gPropSuite->propSetString(props, kOfxImageEffectPropSupportedPixelDepths, 0, kOfxBitDepthByte);
+    gPropSuite->propSetString(props, kOfxImageEffectPropSupportedPixelDepths, 1, kOfxBitDepthFloat);
+
+    // 源剪辑
+    gEffectSuite->clipDefine(effect, kOfxImageEffectSimpleSourceClipName, &props);
+    gPropSuite->propSetString(props, kOfxImageClipPropOptional, 0, "0");
+    gPropSuite->propSetString(props, kOfxImageEffectPropSupportedComponents, 0, kOfxImageComponentRGBA);
+    gPropSuite->propSetString(props, kOfxImageEffectPropSupportedComponents, 1, kOfxImageComponentRGB);
+    gPropSuite->propSetString(props, kOfxImageEffectPropSupportedPixelDepths, 0, kOfxBitDepthByte);
+    gPropSuite->propSetString(props, kOfxImageEffectPropSupportedPixelDepths, 1, kOfxBitDepthFloat);
+
+    OfxParamSetHandle params;
+    gEffectSuite->getParamSet(effect, &params);
+
+    // 总开关
+    gParamSuite->paramDefine(params, kOfxParamTypeBoolean, P_ENABLE, &props);
+    setLabel(props, "启用美颜", nullptr);
+    gPropSuite->propSetInt(props, kOfxParamPropDefault, 0, 1);
+
+    // 分组 1：皮肤管理
+    defineGroup(params, "grpSkin", "皮肤管理");
+    defineDouble(params, P_SMOOTH,   "磨皮", "0-100，过高失去纹理", 0, 0, 1, "grpSkin");
+    defineDouble(params, P_WHITEN,   "美白", "提亮肤色", 0, 0, 1, "grpSkin");
+    defineDouble(params, P_RUDDY,    "红润", "气色提亮", 0, 0, 1, "grpSkin");
+    defineDouble(params, P_EVEN,     "匀肤", "统一肤色", 0, 0, 1, "grpSkin");
+    defineDouble(params, P_WRINKLE,  "祛法令纹", "柔化鼻翼两侧", 0, 0, 1, "grpSkin");
+    defineDouble(params, P_SHARPEN,  "清晰度", "USM 锐化", 0, 0, 1, "grpSkin");
+
+    // 分组 2：脸型五官
+    defineGroup(params, "grpFace", "脸型五官");
+    defineDouble(params, P_FACESLIM, "瘦脸", "收拢下颌", 0, 0, 1, "grpFace");
+    defineDouble(params, P_EYEBIG,   "大眼", "放大眼部", 0, 0, 1, "grpFace");
+    defineDouble(params, P_NOSLESLIM,"瘦鼻", "收窄鼻翼", 0, 0, 1, "grpFace");
+    defineDouble(params, P_CHIN,     "下巴", "0.5 不变", 0.5, 0, 1, "grpFace");
+    defineDouble(params, P_MOUTH,    "嘴大小", "0.5 不变", 0.5, 0, 1, "grpFace");
+    defineDouble(params, P_FULL,     "丰盈", "苹果肌填充", 0, 0, 1, "grpFace");
+
+    // 分组 3：美妆
+    defineGroup(params, "grpMakeup", "美妆");
+    defineDouble(params, P_LIPSTICK, "口红", "唇部着色", 0, 0, 1, "grpMakeup");
+    defineDouble(params, P_BLUSH,    "腮红", "颧骨红润", 0, 0, 1, "grpMakeup");
+    defineDouble(params, P_CONTOUR,  "修容", "阴影+高光", 0, 0, 1, "grpMakeup");
+    defineDouble(params, P_EYESHADOW,"眼影", "眼睑着色", 0, 0, 1, "grpMakeup");
+    defineDouble(params, P_EYEBROW,  "眉毛", "眉形加深", 0, 0, 1, "grpMakeup");
+    defineDouble(params, P_EYELINER, "眼线", "沿眼睑描边", 0, 0, 1, "grpMakeup");
+    defineDouble(params, P_PUPIL,    "美瞳", "虹膜着色", 0, 0, 1, "grpMakeup");
+    defineDouble(params, P_TEETH,    "白牙", "内唇提亮", 0, 0, 1, "grpMakeup");
+
+    // 分组 4：美体
+    defineGroup(params, "grpBody", "美体");
+    defineDouble(params, P_BODYSLIM, "瘦身", "躯干收拢", 0, 0, 1, "grpBody");
+    defineDouble(params, P_WAIST,    "瘦腰", "腰部收拢", 0, 0, 1, "grpBody");
+    defineDouble(params, P_LEGS,     "长腿", "下肢拉伸", 0, 0, 1, "grpBody");
+    defineDouble(params, P_HEAD,     "小头", "头部缩小", 0, 0, 1, "grpBody");
+    defineDouble(params, P_SHOULDER, "肩宽", "0.5 不变", 0.5, 0, 1, "grpBody");
+
+    // 分组 5：高级
+    defineGroup(params, "grpAdv", "高级设置");
+    gParamSuite->paramDefine(params, kOfxParamTypeInteger, P_TARGETFACE, &props);
+    setLabel(props, "目标人脸ID", "-1 表示全部人脸");
+    gPropSuite->propSetInt(props, kOfxParamPropDefault, 0, -1);
+    gPropSuite->propSetInt(props, kOfxParamPropMin, 0, -1);
+    gPropSuite->propSetInt(props, kOfxParamPropMax, 0, 20);
+    gPropSuite->propSetString(props, kOfxParamPropParent, 0, "grpAdv");
+
+    defineDouble(params, P_CONF, "检测置信度", "人脸检测阈值", 0.6, 0.1, 0.95, "grpAdv");
+
+    gParamSuite->paramDefine(params, kOfxParamTypeString, P_LBFMODEL, &props);
+    setLabel(props, "LBF模型路径", "68点模型lbfmodel.yaml绝对路径，留空用几何方案");
+    gPropSuite->propSetString(props, kOfxParamPropDefault, 0, "");
+    gPropSuite->propSetString(props, kOfxParamPropStringMode, 0, kOfxParamStringIsFilePath);
+    gPropSuite->propSetString(props, kOfxParamPropParent, 0, "grpAdv");
+
+    return kOfxStatOK;
+}
+
+// ---------------------------------------------------------------------------
+// CreateInstance / DestroyInstance
+// ---------------------------------------------------------------------------
+static void cacheParam(OfxParamSetHandle params, const char *name, OfxParamHandle &h) {
+    gParamSuite->paramGetHandle(params, name, &h, nullptr);
+}
+
+static OfxStatus beautyCreateInstance(OfxImageEffectHandle effect,
+                                       OfxPropertySetHandle /*inArgs*/) {
+    BeautyInstance *inst = new BeautyInstance();
+    OfxPropertySetHandle props;
+    gEffectSuite->getPropertySet(effect, &props);
+    gPropSuite->propSetPointer(props, kOfxPropInstanceData, 0, inst);
+
+    OfxParamSetHandle params;
+    gEffectSuite->getParamSet(effect, &params);
+    cacheParam(params, P_SMOOTH, inst->hSmooth); cacheParam(params, P_WHITEN, inst->hWhiten);
+    cacheParam(params, P_RUDDY, inst->hRuddy); cacheParam(params, P_EVEN, inst->hEven);
+    cacheParam(params, P_WRINKLE, inst->hWrinkle); cacheParam(params, P_SHARPEN, inst->hSharpen);
+    cacheParam(params, P_FACESLIM, inst->hFaceSlim); cacheParam(params, P_EYEBIG, inst->hEyeBig);
+    cacheParam(params, P_NOSLESLIM, inst->hNoseSlim); cacheParam(params, P_CHIN, inst->hChin);
+    cacheParam(params, P_MOUTH, inst->hMouth); cacheParam(params, P_FULL, inst->hFull);
+    cacheParam(params, P_LIPSTICK, inst->hLipstick); cacheParam(params, P_BLUSH, inst->hBlush);
+    cacheParam(params, P_CONTOUR, inst->hContour); cacheParam(params, P_EYESHADOW, inst->hEyeShadow);
+    cacheParam(params, P_EYEBROW, inst->hEyebrow); cacheParam(params, P_EYELINER, inst->hEyeliner);
+    cacheParam(params, P_PUPIL, inst->hPupil); cacheParam(params, P_TEETH, inst->hTeeth);
+    cacheParam(params, P_BODYSLIM, inst->hBodySlim); cacheParam(params, P_WAIST, inst->hWaist);
+    cacheParam(params, P_LEGS, inst->hLegs); cacheParam(params, P_HEAD, inst->hHead);
+    cacheParam(params, P_SHOULDER, inst->hShoulder);
+    cacheParam(params, P_TARGETFACE, inst->hTargetFace); cacheParam(params, P_CONF, inst->hConf);
+    cacheParam(params, P_LBFMODEL, inst->hLbfModel); cacheParam(params, P_ENABLE, inst->hEnable);
+    return kOfxStatOK;
+}
+
+static OfxStatus beautyDestroyInstance(OfxImageEffectHandle effect) {
+    BeautyInstance *inst = getInstance(effect);
+    delete inst;
+    OfxPropertySetHandle props;
+    gEffectSuite->getPropertySet(effect, &props);
+    gPropSuite->propSetPointer(props, kOfxPropInstanceData, 0, nullptr);
+    return kOfxStatOK;
+}
+
+// ---------------------------------------------------------------------------
+// 参数读取（渲染时按时间取值，支持关键帧）
+// ---------------------------------------------------------------------------
+static double getD(OfxParamHandle h, OfxTime t, double def) {
+    double v = def;
+    if (h && gParamSuite->paramGetValueAtTime(h, t, &v) == kOfxStatOK) return v;
+    return def;
+}
+static int getI(OfxParamHandle h, OfxTime t, int def) {
+    int v = def;
+    if (h && gParamSuite->paramGetValueAtTime(h, t, &v) == kOfxStatOK) return v;
+    return def;
+}
+static std::string getS(OfxParamHandle h, OfxTime t) {
+    const char *v = nullptr;
+    if (h && gParamSuite->paramGetValueAtTime(h, t, &v) == kOfxStatOK && v) return v;
+    return "";
+}
+
+static void readSettings(BeautyInstance *in, OfxTime t, dvbeauty::BeautySettings &s) {
+    s.enabled   = getI(in->hEnable, t, 1) != 0;
+    s.smooth=getD(in->hSmooth,t,0); s.whiten=getD(in->hWhiten,t,0);
+    s.ruddy=getD(in->hRuddy,t,0);  s.evenSkin=getD(in->hEven,t,0);
+    s.deWrinkle=getD(in->hWrinkle,t,0); s.sharpen=getD(in->hSharpen,t,0);
+    s.faceSlim=getD(in->hFaceSlim,t,0); s.eyeBig=getD(in->hEyeBig,t,0);
+    s.noseSlim=getD(in->hNoseSlim,t,0); s.chin=getD(in->hChin,t,0.5);
+    s.mouth=getD(in->hMouth,t,0.5); s.full=getD(in->hFull,t,0);
+    s.lipstick=getD(in->hLipstick,t,0); s.blush=getD(in->hBlush,t,0);
+    s.contour=getD(in->hContour,t,0); s.eyeShadow=getD(in->hEyeShadow,t,0);
+    s.eyebrow=getD(in->hEyebrow,t,0); s.eyeliner=getD(in->hEyeliner,t,0);
+    s.pupil=getD(in->hPupil,t,0); s.teeth=getD(in->hTeeth,t,0);
+    s.bodySlim=getD(in->hBodySlim,t,0); s.waist=getD(in->hWaist,t,0);
+    s.longLegs=getD(in->hLegs,t,0); s.smallHead=getD(in->hHead,t,0);
+    s.shoulder=getD(in->hShoulder,t,0.5);
+    s.targetFace=getI(in->hTargetFace,t,-1); s.detectConf=getD(in->hConf,t,0.6);
+}
+
+// ---------------------------------------------------------------------------
+// 图像获取 helper
+// ---------------------------------------------------------------------------
+struct ImgInfo {
+    OfxPropertySetHandle handle = nullptr;
+    void *data = nullptr;
+    int rowBytes = 0;
+    int bitDepth = 0;
+    bool isAlpha = false;
+    int x1=0,y1=0,x2=0,y2=0;
+};
+
+static bool getImage(OfxImageClipHandle clip, OfxTime t, ImgInfo &out) {
+    OfxPropertySetHandle img = nullptr;
+    if (gEffectSuite->clipGetImage(clip, t, nullptr, &img) != kOfxStatOK) return false;
+    out.handle = img;
+    gPropSuite->propGetPointer(img, kOfxImagePropData, 0, &out.data);
+    gPropSuite->propGetInt(img, kOfxImagePropRowBytes, 0, &out.rowBytes);
+    gPropSuite->propGetInt(img, kOfxImageEffectPropPixelDepth, 0, &out.bitDepth);
+    char *comps = nullptr;
+    gPropSuite->propGetString(img, kOfxImageEffectPropComponents, 0, &comps);
+    out.isAlpha = comps && std::strcmp(comps, kOfxImageComponentAlpha) == 0;
+    gPropSuite->propGetIntN(img, kOfxImagePropBounds, 4, &out.x1);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Render
+// ---------------------------------------------------------------------------
+static OfxStatus beautyRender(OfxImageEffectHandle effect,
+                               OfxPropertySetHandle inArgs,
+                               OfxPropertySetHandle /*outArgs*/) {
+    BeautyInstance *inst = getInstance(effect);
+    if (!inst) return kOfxStatFailed;
+
+    OfxTime t = 0;
+    gPropSuite->propGetDouble(inArgs, kOfxPropTime, 0, &t);
+
+    dvbeauty::BeautySettings s;
+    readSettings(inst, t, s);
+
+    std::string modelPath = getS(inst->hLbfModel, t);
+    if (!inst->initialized || modelPath != inst->lastModelPath) {
+        inst->processor.initialize(modelPath);
+        inst->initialized = true;
+        inst->lastModelPath = modelPath;
+    }
+
+    // 剪辑句柄
+    OfxImageClipHandle srcClip, dstClip;
+    gEffectSuite->clipGetHandle(effect, kOfxImageEffectSimpleSourceClipName, &srcClip, nullptr);
+    gEffectSuite->clipGetHandle(effect, kOfxImageEffectOutputClipName, &dstClip, nullptr);
+
+    ImgInfo src, dst;
+    if (!getImage(srcClip, t, src)) return kOfxStatFailed;
+    if (!getImage(dstClip, t, dst)) {
+        gEffectSuite->clipReleaseImage(src.handle);
+        return kOfxStatFailed;
+    }
+
+    int width = src.x2 - src.x1, height = src.y2 - src.y1;
+    if (width <= 0 || height <= 0 || !src.data || !dst.data) {
+        gEffectSuite->clipReleaseImage(src.handle);
+        gEffectSuite->clipReleaseImage(dst.handle);
+        return kOfxStatOK;
+    }
+
+    char *depthStr = nullptr;
+    gPropSuite->propGetString(src.handle, kOfxImageEffectPropPixelDepth, 0, &depthStr);
+    bool isFloat = depthStr && std::strcmp(depthStr, kOfxBitDepthFloat) == 0;
+
+    // 本插件声明支持 RGBA/RGB，源通常是 RGBA（4 通道）
+    cv::Mat srcMat(height, width, isFloat ? CV_32FC4 : CV_8UC4, src.data, src.rowBytes);
+    cv::Mat dstMat(height, width, isFloat ? CV_32FC4 : CV_8UC4, dst.data, dst.rowBytes);
+
+    cv::Mat bgr;
+    if (isFloat) {
+        cv::Mat bgr8;
+        srcMat.convertTo(bgr8, CV_8U, 255.0);
+        cv::cvtColor(bgr8, bgr, cv::COLOR_BGRA2BGR);
+    } else {
+        cv::cvtColor(srcMat, bgr, cv::COLOR_BGRA2BGR);
+    }
+
+    if (s.enabled) inst->processor.process(bgr, s);
+
+    cv::Mat bgra;
+    cv::cvtColor(bgr, bgra, cv::COLOR_BGR2BGRA);
+    if (isFloat) {
+        cv::Mat f32;
+        bgra.convertTo(f32, CV_32F, 1.0/255.0);
+        f32.copyTo(dstMat);
+    } else {
+        bgra.copyTo(dstMat);
+    }
+
+    gEffectSuite->clipReleaseImage(src.handle);
+    gEffectSuite->clipReleaseImage(dst.handle);
+    return kOfxStatOK;
+}
+
+// ---------------------------------------------------------------------------
+// 其他 action
+// ---------------------------------------------------------------------------
+static OfxStatus beautyIsIdentity(OfxImageEffectHandle, OfxPropertySetHandle,
+                                   OfxPropertySetHandle) {
+    return kOfxStatReplyNo;
+}
+static OfxStatus beautyInstanceChanged(OfxImageEffectHandle effect,
+                                        OfxPropertySetHandle inArgs,
+                                        OfxPropertySetHandle) {
+    // 时间线跳转时可重置跟踪（简化：仅记录）
+    (void)effect; (void)inArgs;
+    return kOfxStatOK;
+}
+
+static OfxStatus beautyMain(const char *action, const void *handle,
+                             OfxPropertySetHandle inArgs, OfxPropertySetHandle outArgs) {
+    OfxImageEffectHandle fx = reinterpret_cast<OfxImageEffectHandle>(const_cast<void*>(handle));
+    if (std::strcmp(action, kOfxActionLoad) == 0) return beautyLoad();
+    if (std::strcmp(action, kOfxActionUnload) == 0) return beautyUnload();
+    if (std::strcmp(action, kOfxActionDescribe) == 0) return beautyDescribe(fx);
+    if (std::strcmp(action, kOfxImageEffectActionDescribeInContext) == 0)
+        return beautyDescribeInContext(fx, inArgs);
+    if (std::strcmp(action, kOfxActionCreateInstance) == 0)
+        return beautyCreateInstance(fx, inArgs);
+    if (std::strcmp(action, kOfxActionDestroyInstance) == 0)
+        return beautyDestroyInstance(fx);
+    if (std::strcmp(action, kOfxImageEffectActionRender) == 0)
+        return beautyRender(fx, inArgs, outArgs);
+    if (std::strcmp(action, kOfxImageEffectActionIsIdentity) == 0)
+        return beautyIsIdentity(fx, inArgs, outArgs);
+    if (std::strcmp(action, kOfxActionInstanceChanged) == 0)
+        return beautyInstanceChanged(fx, inArgs, outArgs);
+    if (std::strcmp(action, kOfxActionPurgeCaches) == 0 ||
+        std::strcmp(action, kOfxImageEffectActionBeginSequenceRender) == 0 ||
+        std::strcmp(action, kOfxImageEffectActionEndSequenceRender) == 0)
+        return kOfxStatOK;
+    return kOfxStatReplyDefault;
+}
+
+// ---------------------------------------------------------------------------
+// 导出
+// ---------------------------------------------------------------------------
+static OfxPlugin beautyPlugin = {
+    kOfxImageEffectPluginApi,
+    kOfxImageEffectPluginApiVersion,
+    PLUGIN_IDENTIFIER,
+    PLUGIN_VERSION_MAJOR,
+    PLUGIN_VERSION_MINOR,
+    beautySetHost,
+    beautyMain
+};
+
+extern "C" {
+OfxExport int OfxGetNumberOfPlugins(void) { return 1; }
+OfxExport OfxPlugin *OfxGetPlugin(int nth) { return nth == 0 ? &beautyPlugin : nullptr; }
+}
