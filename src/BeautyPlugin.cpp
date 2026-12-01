@@ -483,7 +483,45 @@ static OfxPlugin beautyPlugin = {
     beautyMain
 };
 
+// ---------------------------------------------------------------------------
+// Windows: 把本 DLL 所在目录加入 DLL 搜索路径。
+// 达芬奇用 LoadLibrary 加载 .ofx，但不会把 .ofx 所在目录加入搜索路径，
+// 导致 conda 版 OpenCV 的依赖 DLL 找不到 -> "Failed to load"。
+// 在 OfxGetNumberOfPlugins（宿主第一个调用的导出函数）里注册，配合
+// delay-load 链接（见 CMakeLists），即可让所有依赖从本目录解析。
+// ---------------------------------------------------------------------------
+#if defined(_WIN32)
+#include <windows.h>
+extern "C" OfxExport int OfxGetNumberOfPlugins(void);  // 前置声明
+static void registerDllSearchPath() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    HMODULE hmod = nullptr;
+    // 用导出函数地址反查本模块句柄（导出函数不会被内联优化）
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(&OfxGetNumberOfPlugins), &hmod) && hmod) {
+        char path[MAX_PATH];
+        DWORD n = GetModuleFileNameA(hmod, path, MAX_PATH);
+        if (n > 0 && n < MAX_PATH) {
+            // 截断到最后一个反斜杠（得到目录）
+            for (int i = (int)n - 1; i >= 0; --i) {
+                if (path[i] == '\\' || path[i] == '/') { path[i] = '\0'; break; }
+            }
+            AddDllDirectoryA(path);  // Win8+，影响后续 LoadLibrary
+            SetDllDirectoryA(path);  // 兼容旧行为
+        }
+    }
+}
+#endif
+
 extern "C" {
-OfxExport int OfxGetNumberOfPlugins(void) { return 1; }
+OfxExport int OfxGetNumberOfPlugins(void) {
+#if defined(_WIN32)
+    registerDllSearchPath();
+#endif
+    return 1;
+}
 OfxExport OfxPlugin *OfxGetPlugin(int nth) { return nth == 0 ? &beautyPlugin : nullptr; }
 }

@@ -1,98 +1,86 @@
 ====================================================================
- WB Beauty 达芬奇美颜插件 — Windows 安装说明（修正版）
+ WB Beauty 达芬奇美颜插件 — Windows 安装说明（v3 自包含版）
 ====================================================================
 
-★ 之前找不到插件的原因：裸的 .ofx 文件达芬奇不认。
-  达芬奇只扫描 ".ofx.bundle 文件夹"（里面按平台分目录）。
-  本压缩包已经是正确的 bundle 结构，按下面做即可。
+本次修复：补齐了之前缺失的 abseil_dll.dll / utf8_validity.dll，
+并把全部依赖（含 VC++ 运行库）打包进 bundle，已在云端 Windows
+机器用真实加载器验证：加载成功。
 
 --------------------------------------------------------------------
  第 1 步：退出达芬奇
 --------------------------------------------------------------------
- 必须完全关闭 DaVinci Resolve（右下角托盘图标也要退出）。
- 达芬奇只在启动时扫描插件，运行中放进去不会生效。
+ 必须完全关闭 DaVinci Resolve（托盘图标也要退出）。
+ 达芬奇只在启动时扫描插件。
 
 --------------------------------------------------------------------
- 第 2 步：确认你是 Studio（付费）版
+ 第 2 步：确认 Studio 版
 --------------------------------------------------------------------
- 免费版不加载任何第三方 OFX 插件，怎么放都找不到。
- 查看方法：达芬奇 → 帮助(Help) → 关于(About)，
- 标题带 "Studio" 字样才可以。
+ 免费版不加载任何第三方 OFX 插件。
+ 帮助(Help) → 关于(About)，标题带 "Studio" 才行。
 
 --------------------------------------------------------------------
- 第 3 步：复制整个文件夹（关键！）
+ 第 3 步：复制整个 bundle 文件夹
 --------------------------------------------------------------------
- 打开这个路径（注意是 Program Files，不是 Program Files (x86)）：
+ 目标路径（注意是 Program Files，无 x86）：
 
      C:\Program Files\Common Files\OFX\Plugins\
 
- 如果 Plugins 文件夹不存在，就手动新建（需要管理员权限）。
+ 若 Plugins 文件夹不存在就新建（需管理员权限）。
 
- 把压缩包里的整个文件夹：
+ 把压缩包里的整个文件夹 WBBeauty.ofx.bundle 拖进去。
+ 最终结构：
 
-     WBBeauty.ofx.bundle
-
- 原封不动地拖进 Plugins 目录。最终结构必须是这样：
-
-     C:\Program Files\Common Files\OFX\Plugins\
+     ...\OFX\Plugins\
        └─ WBBeauty.ofx.bundle\
-            ├─ Contents\
-            │   ├─ Win64\
-            │   │   ├─ WBBeauty.ofx      ← 插件主体
-            │   │   └─ *.dll             ← 67 个依赖库
-            │   └─ Resources\
-            │       └─ lbfmodel.yaml     ← 人脸关键点模型
-            └─ (无其他文件也没关系)
+            └─ Contents\
+                 ├─ Win64\
+                 │    ├─ WBBeauty.ofx
+                 │    └─ 16 个 dll（含 VC++ 运行库，全部已打包）
+                 └─ Resources\
+                      └─ lbfmodel.yaml
 
- ✗ 错误做法：把 WBBeauty.ofx 单独复制到 Plugins 根目录
- ✗ 错误做法：把 bundle 里的文件散开放进 Plugins
- ✓ 正确做法：复制 WBBeauty.ofx.bundle 这"一个文件夹"整体
+ ★ 本版本已自包含全部依赖，无需再手动设置 PATH 环境变量。
+ ★ 关键：复制的是 "WBBeauty.ofx.bundle" 这一个文件夹整体，
+   不要只复制里面的 .ofx，也不要把内容散开放。
 
 --------------------------------------------------------------------
- 第 4 步：清理插件缓存（如果之前装过失败的版本）
+ 第 4 步：清理旧缓存（重要！之前加载失败的记录会残留）
 --------------------------------------------------------------------
- 因为你之前放过裸 .ofx，达芬奇可能缓存了错误列表。删除它：
+ 把下面这个文件改名为 .old：
 
      C:\Users\你的用户名\AppData\Roaming\Blackmagic Design\
         DaVinci Resolve\Support\OFXPluginCacheV2.xml
 
- 把它改名为 OFXPluginCacheV2.xml.old 即可。
- （AppData 是隐藏文件夹，在资源管理器地址栏直接粘贴路径）
+ 改为 → OFXPluginCacheV2.xml.old
+ （AppData 是隐藏文件夹，直接在资源管理器地址栏粘贴路径）
+
+ 如果之前用过旧版，也请把 Plugins 目录里旧的 WBBeauty.ofx
+ （散放的那几个文件）删掉，避免干扰。
 
 --------------------------------------------------------------------
- 第 5 步：启动达芬奇并确认
+ 第 5 步：启动并验证
 --------------------------------------------------------------------
- 1. 打开达芬奇 → 设置(Preferences) → 系统(System) → 视频插件(Video Plugins)
-    找到 "WB Beauty"，确认前面勾选中，状态是 "Loaded Successfully"。
-    - 如果这里根本没列出 → 说明 bundle 路径/结构还是不对，回到第 3 步
-    - 如果列出但显示 "Failed to load" → 看下面"疑难解答"
+ 1. 打开达芬奇 → 设置 → 系统 → 视频插件(Video Plugins)
+    找到 WB Beauty，勾选状态应为 "Loaded Successfully"。
 
- 2. 调色页(Color) → 右上角"效果"(Effects) → Open FX 分类
-    找到 "WB Beauty" 分组，拖到节点上即可使用。
+ 2. 调色页 → 右上角"效果" → Open FX → 找到 "WB Beauty" 分组，
+    拖到节点上使用。
 
 --------------------------------------------------------------------
- 疑难解答
+ 如果还是失败
 --------------------------------------------------------------------
- Q: Video Plugins 里没有 WB Beauty
- A: ① 确认路径是 Program Files（无 x86）
-    ② 确认复制的是 WBBeauty.ofx.bundle 整个文件夹
-    ③ 确认是 Studio 版
-    ④ 做完第 4 步清缓存，再重启
+ 请把"视频插件"页面里 WB Beauty 那一行的状态文字截图发我。
+ 常见状态含义：
+   - Loaded Successfully  → 成功，去效果面板找
+   - Failed to load       → 依赖问题，告诉我具体状态
+   - 列表中根本没有       → 路径或 bundle 结构问题 / 非 Studio 版
 
- Q: 显示 "Failed to load" / "加载失败"
- A: 依赖 DLL 没被找到。把下面这个目录加入系统 PATH 环境变量：
-    C:\Program Files\Common Files\OFX\Plugins\WBBeauty.ofx.bundle\Contents\Win64
-    加入后重启电脑，再开达芬奇。
-
- Q: 插件出现了，但美颜面板里想用精确 68 点
- A: 在插件参数"高级设置 → LBF 模型路径"里填：
-    C:\Program Files\Common Files\OFX\Plugins\WBBeauty.ofx.bundle\Contents\Resources\lbfmodel.yaml
-    不填也能用（自动降级为几何方案，形变精度中等）。
-
- Q: 还是不行
- A: 把"视频插件"页面里 WB Beauty 那一行的状态文字截图发我，
-    我根据状态精确判断问题所在。
+ 高级排查：从 Win64 目录打开命令行运行
+   dumpbin /dependents WBBeauty.ofx
+ 看是否有缺失 dll（需装 VS 的 dumpbin 工具）。
 
 ====================================================================
- 补充：LBF 模型 55MB 已在 bundle 内，无需另外下载。
+ LBF 精确 68 点模型已内置。插件参数"高级设置 → LBF模型路径"填：
+ C:\Program Files\Common Files\OFX\Plugins\WBBeauty.ofx.bundle\Contents\Resources\lbfmodel.yaml
+ 不填则用几何方案（可用，精度中等）。
 ====================================================================

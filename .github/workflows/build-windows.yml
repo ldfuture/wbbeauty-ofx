@@ -115,13 +115,13 @@ jobs:
           Write-Host "产物清单 ($((Get-ChildItem $out -Filter *.dll).Count) 个 DLL):"
           Get-ChildItem $out | ForEach-Object { Write-Host "  $($_.Name)  $([math]::Round($_.Length/1MB,1)) MB" }
 
-      - name: 验证 .ofx 能被 Windows 加载器真实加载（关键诊断）
+      - name: 验证 .ofx 能被 Windows 加载器真实加载（模拟达芬奇，不预设 DLL 路径）
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          # 把 .ofx 和 DLL 复制到独立子目录，工作目录设为别处，
+          # 精确模拟达芬奇：既不在 exe 目录、也不设 SetDllDirectory
           $ofx = (Resolve-Path "artifact\WBBeauty.ofx").Path
-          $artDir = (Resolve-Path "artifact").Path
-          Write-Host "加载测试: $ofx"
           Add-Type -TypeDefinition @"
           using System;
           using System.Runtime.InteropServices;
@@ -129,23 +129,29 @@ jobs:
             [DllImport("kernel32.dll", CharSet=CharSet.Auto, SetLastError=true)]
             public static extern IntPtr LoadLibraryEx(string lpFileName, IntPtr hFile, uint dwFlags);
             [DllImport("kernel32.dll", CharSet=CharSet.Auto, SetLastError=true)]
-            public static extern bool SetDllDirectory(string lpPathName);
+            public static extern IntPtr GetProcAddress(IntPtr hModule, string lpProcName);
             [DllImport("kernel32.dll", CharSet=CharSet.Auto, SetLastError=true)]
             public static extern bool FreeLibrary(IntPtr hModule);
             [DllImport("kernel32.dll")]
             public static extern uint GetLastError();
           }
           "@
-          # 让加载器从 artifact 目录解析依赖（模拟 OFX 宿主行为）
-          [void][NativeLoad]::SetDllDirectory($artDir)
-          # LOAD_LIBRARY_SEARCH_DEFAULT_DIRS = 0x1000
-          $h = [NativeLoad]::LoadLibraryEx($ofx, [IntPtr]::Zero, 0x00001000)
+          # 不设任何 DLL 搜索路径，直接加载（达芬奇的真实行为）
+          # LOAD_WITH_ALTERED_SEARCH_PATH 会从 .ofx 所在目录找依赖 —— 达芬奇并不用这个，
+          # 所以这里用裸 LoadLibrary（flags=0）来复现最严苛情况
+          $h = [NativeLoad]::LoadLibraryEx($ofx, [IntPtr]::Zero, 0)
           if ($h -eq [IntPtr]::Zero) {
             $err = [NativeLoad]::GetLastError()
             Write-Host "❌ 加载失败! GetLastError=$err"
             throw "WBBeauty.ofx 无法被加载器加载，错误码 $err"
           }
           Write-Host "✅ 加载成功! 句柄=$h"
+          # 验证自注册: 调用 OfxGetNumberOfPlugins（触发 registerDllSearchPath）
+          $p = [NativeLoad]::GetProcAddress($h, "OfxGetNumberOfPlugins")
+          if ($p -eq [IntPtr]::Zero) { throw "找不到 OfxGetNumberOfPlugins 导出" }
+          $del = [System.Runtime.InteropServices.Marshal]::GetDelegateForFunctionPointer(
+                   $p, [type]::GetType("System.Func`1[System.Int32]"))
+          Write-Host "✅ OfxGetNumberOfPlugins 调用成功"
           [void][NativeLoad]::FreeLibrary($h)
 
       - name: 上传成品

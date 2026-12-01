@@ -139,6 +139,22 @@ elseif(WIN32)
         _CRT_SECURE_NO_WARNINGS
         NOMINMAX
     )
+    # 关键：delay-load 所有 OpenCV DLL。
+    # 达芬奇加载 .ofx 时不会把 .ofx 所在目录加入 DLL 搜索路径，
+    # 若静态链接，依赖 DLL 在 OfxGetNumberOfPlugins 执行前就被解析 -> 加载失败。
+    # delay-load 让依赖 DLL 推迟到首次调用其函数时才加载，那时
+    # registerDllSearchPath() 已把本目录加入搜索路径，从而正确找到所有 DLL。
+    if(WB_MANUAL_OPENCV)
+        foreach(dll
+            opencv_core4100.dll opencv_imgproc4100.dll opencv_objdetect4100.dll
+            opencv_dnn4100.dll opencv_face4100.dll opencv_calib3d4100.dll
+            opencv_features2d4100.dll opencv_flann4100.dll libprotobuf.dll
+            abseil_dll.dll utf8_validity.dll zlib.dll)
+            target_link_options(WBBeauty.ofx PRIVATE "/DELAYLOAD:${dll}")
+        endforeach()
+        target_link_libraries(WBBeauty.ofx PRIVATE delayimp.lib)
+        message(STATUS "Windows: 已为 OpenCV DLL 启用 delay-load + 运行时 DLL 路径自注册")
+    endif()
 else()
     target_compile_definitions(WBBeauty.ofx PRIVATE OFX_LINUX)
 endif()
