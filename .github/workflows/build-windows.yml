@@ -105,15 +105,48 @@ jobs:
           $out = "artifact"
           New-Item -ItemType Directory -Force -Path $out | Out-Null
           Copy-Item $ofx.FullName "$out\WBBeauty.ofx"
-          # 复制 conda opencv 的运行期 DLL（opencv_* 及其依赖）
+          # 复制 conda Library/bin 下的全部 DLL（opencv_* + abseil + protobuf + zlib + ...）
+          # 关键：libprotobuf.dll 依赖 abseil_dll.dll / utf8_validity.dll，缺一即加载失败
           $bin = "$env:CONDA_PREFIX\Library\bin"
           if (Test-Path $bin) {
             Get-ChildItem -Path $bin -Filter "*.dll" -ErrorAction SilentlyContinue |
-              Where-Object { $_.Name -like "opencv*" -or $_.Name -match "^(libjpeg|libpng|libtiff|zlib|libwebp|libopenjp2|quirc|libprotobuf|lldisasm)" } |
               ForEach-Object { Copy-Item $_.FullName $out -Force -ErrorAction SilentlyContinue }
           }
-          Write-Host "产物清单:"
+          Write-Host "产物清单 ($((Get-ChildItem $out -Filter *.dll).Count) 个 DLL):"
           Get-ChildItem $out | ForEach-Object { Write-Host "  $($_.Name)  $([math]::Round($_.Length/1MB,1)) MB" }
+
+      - name: 验证 .ofx 能被 Windows 加载器真实加载（关键诊断）
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ofx = (Resolve-Path "artifact\WBBeauty.ofx").Path
+          $artDir = (Resolve-Path "artifact").Path
+          Write-Host "加载测试: $ofx"
+          Add-Type -TypeDefinition @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class NativeLoad {
+            [DllImport("kernel32.dll", CharSet=CharSet.Auto, SetLastError=true)]
+            public static extern IntPtr LoadLibraryEx(string lpFileName, IntPtr hFile, uint dwFlags);
+            [DllImport("kernel32.dll", CharSet=CharSet.Auto, SetLastError=true)]
+            public static extern bool SetDllDirectory(string lpPathName);
+            [DllImport("kernel32.dll", CharSet=CharSet.Auto, SetLastError=true)]
+            public static extern bool FreeLibrary(IntPtr hModule);
+            [DllImport("kernel32.dll")]
+            public static extern uint GetLastError();
+          }
+          "@
+          # 让加载器从 artifact 目录解析依赖（模拟 OFX 宿主行为）
+          [void][NativeLoad]::SetDllDirectory($artDir)
+          # LOAD_LIBRARY_SEARCH_DEFAULT_DIRS = 0x1000
+          $h = [NativeLoad]::LoadLibraryEx($ofx, [IntPtr]::Zero, 0x00001000)
+          if ($h -eq [IntPtr]::Zero) {
+            $err = [NativeLoad]::GetLastError()
+            Write-Host "❌ 加载失败! GetLastError=$err"
+            throw "WBBeauty.ofx 无法被加载器加载，错误码 $err"
+          }
+          Write-Host "✅ 加载成功! 句柄=$h"
+          [void][NativeLoad]::FreeLibrary($h)
 
       - name: 上传成品
         uses: actions/upload-artifact@v4

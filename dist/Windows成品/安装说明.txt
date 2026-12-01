@@ -1,0 +1,34 @@
+=====================================================================
+ WB Beauty - Windows 版达芬奇美颜插件（编译成品）
+=====================================================================
+ 本目录是已编译好的 Windows x64 插件，无需再编译。
+
+【前提】
+ 必须是 DaVinci Resolve Studio（付费版）。免费版不加载第三方 OFX 插件。
+
+【安装（3 步）】
+ 1. 把本目录下的 WBBeauty.ofx 和全部 *.dll 一起复制到：
+      C:\Program Files (x86)\Common Files\OFX\Plugins\
+    （需管理员权限。若该目录不存在就新建）
+
+ 2. 把 models 文件夹也一起复制到上面的 Plugins 目录里
+    （内含 lbfmodel.yaml，用于精确 68 点人脸关键点，建议保留）。
+
+ 3. 完全退出并重启 DaVinci Resolve Studio。
+    在 调色页 -> Open FX -> 滤镜 中搜索 "WB Beauty"，拖到节点上即可。
+
+【重要】
+ - WBBeauty.ofx 和所有 DLL 必须放在同一个目录，缺一不可。
+ - 不要单独移动 WBBeauty.ofx，它依赖旁边的 OpenCV DLL 才能加载。
+ - 若达芬奇仍找不到插件，确认是 Studio 版，并以管理员身份重启一次。
+
+【功能】
+ 25 项参数，分 5 组：皮肤管理 / 脸型五官 / 美妆 / 美体 / 高级，全部支持关键帧。
+ 含 LBF 模型时为精确 68 点关键点；删除模型则自动降级为几何平均脸方案。
+
+【技术信息】
+ - 文件：WBBeauty.ofx（PE32+ x64 DLL）
+ - 导出符号：OfxGetPlugin / OfxGetNumberOfPlugins（已验证）
+ - 编译器：MSVC (Visual Studio 2022) + Ninja，OpenCV 4.10.0
+ - 依赖：opencv_core/imgproc/objdetect/dnn/face 4100 及运行库（已随包提供）
+ - 构建来源：https://github.com/ldfuture/wbbeauty-ofx
