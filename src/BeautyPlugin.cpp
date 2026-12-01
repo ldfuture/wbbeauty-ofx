@@ -20,6 +20,7 @@
 #include <cstring>
 #include <cstdio>
 #include <string>
+#include <ctime>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -59,20 +60,55 @@ static std::string moduleDir() {
 
 // 诊断日志：Windows 版达芬奇没有控制台，stderr 不可见，因此同时写文件。
 // 文件放在 .ofx 同目录（该目录通常可写；不可写时静默降级为仅 stderr）。
+static std::string g_logPath;
+static bool g_logPathTried = false;
+
+static void ensureLogPath() {
+    if (g_logPathTried) return;
+    g_logPathTried = true;
+#if defined(_WIN32)
+    std::string dir = moduleDir();
+    if (!dir.empty()) g_logPath = dir + "\\wbbeauty.log";
+#endif
+}
+
+// 时间戳（本地时间 HH:MM:SS），用于区分本次运行与历史残留日志。
+static const char* logStamp() {
+    static char buf[16];
+    std::time_t now = std::time(nullptr);
+    std::tm tmBuf{};
+#if defined(_WIN32)
+    localtime_s(&tmBuf, &now);
+#else
+    localtime_r(&now, &tmBuf);
+#endif
+    std::snprintf(buf, sizeof(buf), "%02d:%02d:%02d", tmBuf.tm_hour, tmBuf.tm_min, tmBuf.tm_sec);
+    return buf;
+}
+
+// 每次 Load 时清空旧日志，确保用户看到的是本次运行的真实打点。
+static void diagLogReset() {
+    ensureLogPath();
+    std::fprintf(stderr, "[WBBeauty] ===== 新会话 %s =====\n", logStamp());
+#if defined(_WIN32)
+    if (!g_logPath.empty()) {
+        FILE *f = std::fopen(g_logPath.c_str(), "w");  // 清空
+        if (f) {
+            std::fprintf(f, "===== WB Beauty 诊断日志 新会话 %s =====\n", logStamp());
+            std::fclose(f);
+        }
+    }
+#endif
+}
+
 static void diagLog(const std::string &msg) {
     std::fprintf(stderr, "[WBBeauty] %s\n", msg.c_str());
 #if defined(_WIN32)
-    static std::string logPath;
-    static bool tried = false;
-    if (!tried) {
-        tried = true;
-        std::string dir = moduleDir();
-        if (!dir.empty()) logPath = dir + "\\wbbeauty.log";
-    }
-    if (!logPath.empty()) {
-        FILE *f = std::fopen(logPath.c_str(), "a");
+    ensureLogPath();
+    if (!g_logPath.empty()) {
+        FILE *f = std::fopen(g_logPath.c_str(), "a");
         if (f) {
-            std::fprintf(f, "%s\n", msg.c_str());
+            std::fprintf(f, "[%s] %s\n", logStamp(), msg.c_str());
             std::fclose(f);
         }
     }
@@ -119,7 +155,6 @@ static const char *P_EYELINER="eyeliner", *P_PUPIL="pupil", *P_TEETH="teeth";
 static const char *P_BODYSLIM="bodySlim", *P_WAIST="waist", *P_LEGS="longLegs";
 static const char *P_HEAD="smallHead", *P_SHOULDER="shoulder";
 static const char *P_TARGETFACE="targetFace", *P_CONF="detectConf", *P_LBFMODEL="lbfModel";
-static const char *P_SHOWBOX="showFaceBox";
 
 // ---------------------------------------------------------------------------
 // 实例数据
@@ -133,7 +168,7 @@ struct BeautyInstance {
     OfxParamHandle hFaceSlim, hEyeBig, hNoseSlim, hChin, hMouth, hFull;
     OfxParamHandle hLipstick, hBlush, hContour, hEyeShadow, hEyebrow, hEyeliner, hPupil, hTeeth;
     OfxParamHandle hBodySlim, hWaist, hLegs, hHead, hShoulder;
-    OfxParamHandle hTargetFace, hConf, hLbfModel, hEnable, hShowBox;
+    OfxParamHandle hTargetFace, hConf, hLbfModel, hEnable;
 };
 
 static BeautyInstance* getInstance(OfxImageEffectHandle effect) {
@@ -177,7 +212,10 @@ static void defineGroup(OfxParamSetHandle params, const char *name, const char *
 // Load / Unload
 // ---------------------------------------------------------------------------
 static OfxStatus beautyLoad(void) {
+    diagLogReset();
+    diagLog("[阶段1/6] Load 开始");
     DV_LOG_INFO("WB Beauty 插件已加载");
+    diagLog("[阶段1/6] Load 完成");
     return kOfxStatOK;
 }
 static OfxStatus beautyUnload(void) { return kOfxStatOK; }
@@ -186,8 +224,13 @@ static OfxStatus beautyUnload(void) { return kOfxStatOK; }
 // Describe
 // ---------------------------------------------------------------------------
 static OfxStatus beautyDescribe(OfxImageEffectHandle effect) {
+    diagLog("[阶段2/6] Describe 开始");
     OfxStatus st = fetchSuites();
-    if (st != kOfxStatOK) return st;
+    if (st != kOfxStatOK) {
+        char b[128]; std::snprintf(b, sizeof(b), "[阶段2/6] Describe fetchSuites 失败 status=%d", (int)st);
+        diagLog(b);
+        return st;
+    }
 
     OfxPropertySetHandle props;
     gEffectSuite->getPropertySet(effect, &props);
@@ -207,6 +250,7 @@ static OfxStatus beautyDescribe(OfxImageEffectHandle effect) {
     gPropSuite->propSetString(props, kOfxImageEffectPropSupportsMultiResolution, 0, "1");
     gPropSuite->propSetString(props, kOfxImageEffectPropSupportsTiles, 0, "1");
 
+    diagLog("[阶段2/6] Describe 完成");
     return kOfxStatOK;
 }
 
@@ -215,6 +259,7 @@ static OfxStatus beautyDescribe(OfxImageEffectHandle effect) {
 // ---------------------------------------------------------------------------
 static OfxStatus beautyDescribeInContext(OfxImageEffectHandle effect,
                                           OfxPropertySetHandle /*inArgs*/) {
+    diagLog("[阶段3/6] DescribeInContext 开始");
     OfxPropertySetHandle props;
 
     // 输出剪辑
@@ -239,19 +284,7 @@ static OfxStatus beautyDescribeInContext(OfxImageEffectHandle effect,
     gParamSuite->paramDefine(params, kOfxParamTypeBoolean, P_ENABLE, &props);
     setLabel(props, "启用美颜", nullptr);
     gPropSuite->propSetInt(props, kOfxParamPropDefault, 0, 1);
-
-    // 分组 0：人脸管理（检测框 + 目标人脸选择）——放在最前面，方便使用
-    defineGroup(params, "grpFaceMgr", "人脸管理");
-    gParamSuite->paramDefine(params, kOfxParamTypeBoolean, P_SHOWBOX, &props);
-    setLabel(props, "显示人脸框", "开启后在画面上标出检测到的人脸及ID；框为红色=应用中，灰色=跳过");
-    gPropSuite->propSetInt(props, kOfxParamPropDefault, 0, 0);
-    gPropSuite->propSetString(props, kOfxParamPropParent, 0, "grpFaceMgr");
-    gParamSuite->paramDefine(params, kOfxParamTypeInteger, P_TARGETFACE, &props);
-    setLabel(props, "应用人脸", "-1=全部人脸；0=ID 0；1=ID 1 …（配合\"显示人脸框\"看ID）");
-    gPropSuite->propSetInt(props, kOfxParamPropDefault, 0, -1);
-    gPropSuite->propSetInt(props, kOfxParamPropMin, 0, -1);
-    gPropSuite->propSetInt(props, kOfxParamPropMax, 0, 20);
-    gPropSuite->propSetString(props, kOfxParamPropParent, 0, "grpFaceMgr");
+    diagLog("[阶段3/6] 参数:总开关 OK");
 
     // 分组 1：皮肤管理
     defineGroup(params, "grpSkin", "皮肤管理");
@@ -261,6 +294,7 @@ static OfxStatus beautyDescribeInContext(OfxImageEffectHandle effect,
     defineDouble(params, P_EVEN,     "匀肤", "统一肤色", 0, 0, 1, "grpSkin");
     defineDouble(params, P_WRINKLE,  "祛法令纹", "柔化鼻翼两侧", 0, 0, 1, "grpSkin");
     defineDouble(params, P_SHARPEN,  "清晰度", "USM 锐化", 0, 0, 1, "grpSkin");
+    diagLog("[阶段3/6] 参数:皮肤管理 OK");
 
     // 分组 2：脸型五官
     defineGroup(params, "grpFace", "脸型五官");
@@ -270,6 +304,7 @@ static OfxStatus beautyDescribeInContext(OfxImageEffectHandle effect,
     defineDouble(params, P_CHIN,     "下巴", "0.5 不变", 0.5, 0, 1, "grpFace");
     defineDouble(params, P_MOUTH,    "嘴大小", "0.5 不变", 0.5, 0, 1, "grpFace");
     defineDouble(params, P_FULL,     "丰盈", "苹果肌填充", 0, 0, 1, "grpFace");
+    diagLog("[阶段3/6] 参数:脸型五官 OK");
 
     // 分组 3：美妆
     defineGroup(params, "grpMakeup", "美妆");
@@ -281,6 +316,7 @@ static OfxStatus beautyDescribeInContext(OfxImageEffectHandle effect,
     defineDouble(params, P_EYELINER, "眼线", "沿眼睑描边", 0, 0, 1, "grpMakeup");
     defineDouble(params, P_PUPIL,    "美瞳", "虹膜着色", 0, 0, 1, "grpMakeup");
     defineDouble(params, P_TEETH,    "白牙", "内唇提亮", 0, 0, 1, "grpMakeup");
+    diagLog("[阶段3/6] 参数:美妆 OK");
 
     // 分组 4：美体
     defineGroup(params, "grpBody", "美体");
@@ -289,17 +325,27 @@ static OfxStatus beautyDescribeInContext(OfxImageEffectHandle effect,
     defineDouble(params, P_LEGS,     "长腿", "下肢拉伸", 0, 0, 1, "grpBody");
     defineDouble(params, P_HEAD,     "小头", "头部缩小", 0, 0, 1, "grpBody");
     defineDouble(params, P_SHOULDER, "肩宽", "0.5 不变", 0.5, 0, 1, "grpBody");
+    diagLog("[阶段3/6] 参数:美体 OK");
 
     // 分组 5：高级
     defineGroup(params, "grpAdv", "高级设置");
-    defineDouble(params, P_CONF, "检测置信度", "人脸检测阈值（调小可检测更多人脸）", 0.6, 0.1, 0.95, "grpAdv");
+    gParamSuite->paramDefine(params, kOfxParamTypeInteger, P_TARGETFACE, &props);
+    setLabel(props, "目标人脸ID", "-1 表示全部人脸");
+    gPropSuite->propSetInt(props, kOfxParamPropDefault, 0, -1);
+    gPropSuite->propSetInt(props, kOfxParamPropMin, 0, -1);
+    gPropSuite->propSetInt(props, kOfxParamPropMax, 0, 20);
+    gPropSuite->propSetString(props, kOfxParamPropParent, 0, "grpAdv");
+
+    defineDouble(params, P_CONF, "检测置信度", "人脸检测阈值", 0.6, 0.1, 0.95, "grpAdv");
 
     gParamSuite->paramDefine(params, kOfxParamTypeString, P_LBFMODEL, &props);
     setLabel(props, "LBF模型路径", "68点模型lbfmodel.yaml绝对路径，留空用几何方案");
     gPropSuite->propSetString(props, kOfxParamPropDefault, 0, "");
     gPropSuite->propSetString(props, kOfxParamPropStringMode, 0, kOfxParamStringIsFilePath);
     gPropSuite->propSetString(props, kOfxParamPropParent, 0, "grpAdv");
+    diagLog("[阶段3/6] 参数:高级/LBF OK");
 
+    diagLog("[阶段3/6] DescribeInContext 完成");
     return kOfxStatOK;
 }
 
@@ -312,7 +358,9 @@ static void cacheParam(OfxParamSetHandle params, const char *name, OfxParamHandl
 
 static OfxStatus beautyCreateInstance(OfxImageEffectHandle effect,
                                        OfxPropertySetHandle /*inArgs*/) {
+    diagLog("[阶段4/6] CreateInstance 开始 new BeautyInstance");
     BeautyInstance *inst = new BeautyInstance();
+    diagLog("[阶段4/6] CreateInstance new 完成, 缓存参数句柄");
     OfxPropertySetHandle props;
     gEffectSuite->getPropertySet(effect, &props);
     gPropSuite->propSetPointer(props, kOfxPropInstanceData, 0, inst);
@@ -334,7 +382,7 @@ static OfxStatus beautyCreateInstance(OfxImageEffectHandle effect,
     cacheParam(params, P_SHOULDER, inst->hShoulder);
     cacheParam(params, P_TARGETFACE, inst->hTargetFace); cacheParam(params, P_CONF, inst->hConf);
     cacheParam(params, P_LBFMODEL, inst->hLbfModel); cacheParam(params, P_ENABLE, inst->hEnable);
-    cacheParam(params, P_SHOWBOX, inst->hShowBox);
+    diagLog("[阶段4/6] CreateInstance 完成");
     return kOfxStatOK;
 }
 
@@ -466,9 +514,6 @@ static OfxStatus beautyRender(OfxImageEffectHandle effect,
         }
     }
 
-    // 是否绘制人脸框
-    bool showBox = getI(inst->hShowBox, t, 0) != 0;
-
     // 整个图像链路必须做异常保护：OFX 插件里抛出的 C++ 异常会传播到
     // 宿主（达芬奇）导致整个程序闪退。任何异常都吞掉并原样输出。
     OfxImageClipHandle srcClip = nullptr, dstClip = nullptr;
@@ -510,23 +555,6 @@ static OfxStatus beautyRender(OfxImageEffectHandle effect,
         else          cv::cvtColor(src8, bgr, cv::COLOR_RGB2BGR);
 
         if (s.enabled) inst->processor.process(bgr, s);
-
-        // 绘制人脸框（在 BGR 上画，随后一起写回输出）
-        if (showBox && inst->processor.isReady()) {
-            const auto &boxes = inst->processor.faceBoxes();
-            int idx = 0;
-            for (const auto &fb : boxes) {
-                cv::Rect r = fb.bbox;
-                if (r.width <= 0 || r.height <= 0) { ++idx; continue; }
-                cv::Scalar color = fb.selected ? cv::Scalar(0, 0, 255) : cv::Scalar(128, 128, 128);
-                cv::rectangle(bgr, r, color, 2);
-                char idbuf[32];
-                std::snprintf(idbuf, sizeof(idbuf), "ID:%d", fb.id);
-                cv::putText(bgr, idbuf, cv::Point(r.x, std::max(0, r.y - 4)),
-                            cv::FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv::LINE_AA);
-                ++idx;
-            }
-        }
 
         // BGR（3 通道）-> 目标通道/位深
         cv::Mat outC;
@@ -570,6 +598,11 @@ static OfxStatus beautyInstanceChanged(OfxImageEffectHandle effect,
 
 static OfxStatus beautyMain(const char *action, const void *handle,
                              OfxPropertySetHandle inArgs, OfxPropertySetHandle outArgs) {
+    // 记录宿主调用的每个 action（跳过高频的 Render 以免刷屏，Render 内部有独立打点）
+    if (action && std::strcmp(action, kOfxImageEffectActionRender) != 0 &&
+        std::strcmp(action, kOfxImageEffectActionIsIdentity) != 0) {
+        diagLog(std::string("[Main] action=") + action);
+    }
     OfxImageEffectHandle fx = reinterpret_cast<OfxImageEffectHandle>(const_cast<void*>(handle));
     if (std::strcmp(action, kOfxActionLoad) == 0) return beautyLoad();
     if (std::strcmp(action, kOfxActionUnload) == 0) return beautyUnload();
