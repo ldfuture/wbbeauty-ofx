@@ -145,13 +145,13 @@ jobs:
             Write-Host "❌ 加载失败! GetLastError=$err"
             throw "WBBeauty.ofx 无法被加载器加载，错误码 $err"
           }
-          Write-Host "✅ 加载成功! 句柄=$h"
-          # 验证自注册: 调用 OfxGetNumberOfPlugins（触发 registerDllSearchPath）
-          $p = [NativeLoad]::GetProcAddress($h, "OfxGetNumberOfPlugins")
-          if ($p -eq [IntPtr]::Zero) { throw "找不到 OfxGetNumberOfPlugins 导出" }
-          $del = [System.Runtime.InteropServices.Marshal]::GetDelegateForFunctionPointer(
-                   $p, [type]::GetType("System.Func`1[System.Int32]"))
-          Write-Host "✅ OfxGetNumberOfPlugins 调用成功"
+          Write-Host "✅ 裸加载成功（不设 DLL 路径）! 句柄=$h"
+          # 列出实际导出的 OFX 符号，确认入口存在
+          $p1 = [NativeLoad]::GetProcAddress($h, "OfxGetNumberOfPlugins")
+          $p2 = [NativeLoad]::GetProcAddress($h, "OfxGetPlugin")
+          Write-Host "OfxGetNumberOfPlugins: $(if($p1 -eq [IntPtr]::Zero){'缺失'}else{'OK'})"
+          Write-Host "OfxGetPlugin: $(if($p2 -eq [IntPtr]::Zero){'缺失'}else{'OK'})"
+          if ($p1 -eq [IntPtr]::Zero -or $p2 -eq [IntPtr]::Zero) { throw "OFX 入口符号缺失" }
           [void][NativeLoad]::FreeLibrary($h)
 
       - name: 上传成品
