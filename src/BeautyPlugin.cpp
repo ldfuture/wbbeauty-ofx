@@ -26,6 +26,12 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+// MSVC 链接器内置符号：指向本 .ofx 模块基址。用它拿模块路径 100% 可靠，
+// 不依赖 GetModuleHandleEx(函数地址) 反查（后者在达芬奇进程里曾静默失败）。
+extern "C" IMAGE_DOS_HEADER __ImageBase;
+// 前置声明：依赖 DLL 加载器与报告（定义在文件末尾），供 Load/Render 阶段使用。
+extern std::string g_bootReport;
+void ensureDllsLoaded();
 #endif
 
 // ---------------------------------------------------------------------------
@@ -43,18 +49,15 @@ extern "C" int OfxGetNumberOfPlugins(void);  // 前置声明（用于反查模�
 // 以及写诊断日志。Windows 上用导出函数地址反查模块句柄，最可靠。
 static std::string moduleDir() {
 #if defined(_WIN32)
-    HMODULE hmod = nullptr;
-    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           reinterpret_cast<LPCSTR>(&OfxGetNumberOfPlugins), &hmod) && hmod) {
-        char path[MAX_PATH] = {0};
-        DWORD n = GetModuleFileNameA(hmod, path, MAX_PATH);
-        if (n > 0 && n < MAX_PATH) {
-            for (int i = (int)n - 1; i >= 0; --i) {
-                if (path[i] == '\\' || path[i] == '/') { path[i] = '\0'; break; }
-            }
-            return std::string(path);
+    // __ImageBase 是本模块 PE 基址，(HMODULE)&__ImageBase 即模块句柄，
+    // 比 GetModuleHandleEx(函数地址) 反查可靠得多。
+    char path[MAX_PATH] = {0};
+    DWORD n = GetModuleFileNameA(reinterpret_cast<HMODULE>(&__ImageBase), path, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        for (int i = (int)n - 1; i >= 0; --i) {
+            if (path[i] == '\\' || path[i] == '/') { path[i] = '\0'; break; }
         }
+        return std::string(path);
     }
 #endif
     return std::string();
@@ -220,6 +223,10 @@ static void defineGroup(OfxParamSetHandle params, const char *name, const char *
 static OfxStatus beautyLoad(void) {
     diagLogReset();
     diagLog("[阶段1/6] Load 开始");
+#if defined(_WIN32)
+    // OfxGetNumberOfPlugins 阶段的预加载报告发生在清空日志之前，这里补写一遍。
+    if (!g_bootReport.empty()) diagLog(g_bootReport);
+#endif
     DV_LOG_INFO("WB Beauty 插件已加载");
     diagLog("[阶段1/6] Load 完成");
     return kOfxStatOK;
@@ -494,6 +501,13 @@ static OfxStatus beautyRender(OfxImageEffectHandle effect,
     // 这里在 Render 中第一次真正需要时才 new，配合外层 SEH 防线，
     // 即使构造触发 DLL 加载异常也不会拖垮宿主。
     if (!inst->processor) {
+#if defined(_WIN32)
+        // 关键：构造 OpenCV 对象前，先把全部依赖 DLL 按绝对路径加载并持有。
+        // 达芬奇渲染阶段可能重置 DLL 搜索路径，只靠 OfxGetNumberOfPlugins
+        // 阶段的一次注册不够——这里再次确保（幂等）。
+        ensureDllsLoaded();
+        diagLog(g_bootReport);
+#endif
         diagLog("[阶段5/6] Render 首次构造 BeautyProcessor");
         inst->processor = new (std::nothrow) dvbeauty::BeautyProcessor();
         if (!inst->processor) {
@@ -716,13 +730,20 @@ static OfxPlugin beautyPlugin = {
 #include <windows.h>
 // OfxGetNumberOfPlugins 已在文件开头声明（第 44 行），此处直接用。
 
-static void registerDllSearchPath() {
-    static bool done = false;
-    if (done) return;
-    done = true;
+// 持有的 DLL 句柄：绝不 FreeLibrary，确保达芬奇内部调用 SetDllDirectory("")
+// 或 FreeLibrary 时不会把已加载的 OpenCV 依赖踢掉。这是 delay-load 能命中
+// 的关键——DLL 一旦以绝对路径进进程，后续按名字 LoadLibrary 就直接复用。
+static HMODULE g_heldDlls[24] = {0};
+std::string g_bootReport;             // 缓存预加载报告，供 diagnostics 阶段输出（extern 声明在前）
+static bool g_dllsReady = false;
 
-    // 依赖顺序：底层工具库在前，opencv 模块在后。全部用绝对路径显式加载，
-    // 逐个记录结果到日志——这样任何 DLL 加载失败都能在 wbbeauty.log 里看到。
+// 确保全部依赖 DLL 已按绝对路径加载进进程（幂等，可重复调用）。
+// 关键：必须在首次构造 OpenCV 对象（BeautyProcessor）之前调用。
+void ensureDllsLoaded() {
+    if (g_dllsReady) return;
+    g_dllsReady = true;  // 先置位，避免重入
+
+    // 依赖顺序：底层工具库在前，opencv 模块在后。
     static const char *kDlls[] = {
         "concrt140.dll", "zlib.dll", "abseil_dll.dll", "utf8_validity.dll",
         "libprotobuf.dll",
@@ -731,45 +752,55 @@ static void registerDllSearchPath() {
         "opencv_objdetect4100.dll", "opencv_face4100.dll"
     };
 
-    HMODULE hmod = nullptr;
-    // 用导出函数地址反查本模块句柄（导出函数不会被内联优化）
-    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           reinterpret_cast<LPCSTR>(&OfxGetNumberOfPlugins), &hmod) && hmod) {
-        char path[MAX_PATH];
-        DWORD n = GetModuleFileNameA(hmod, path, MAX_PATH);
-        if (n > 0 && n < MAX_PATH) {
-            // 截断到最后一个反斜杠（得到目录）
-            for (int i = (int)n - 1; i >= 0; --i) {
-                if (path[i] == '\\' || path[i] == '/') { path[i] = '\0'; break; }
-            }
-            // SetDllDirectory 对所有 Windows 版本生效，足够让后续加载找到 DLL
-            SetDllDirectoryA(path);
-            // AddDllDirectory 是 Win8+ API，头文件可能未声明，用动态方式调用（更稳妥）
-            typedef BOOL (WINAPI *PFN_AddDllDirectory)(LPCSTR);
-            HMODULE k32 = GetModuleHandleA("kernel32.dll");
-            if (k32) {
-                PFN_AddDllDirectory pAdd =
-                    reinterpret_cast<PFN_AddDllDirectory>(GetProcAddress(k32, "AddDllDirectory"));
-                if (pAdd) pAdd(path);
-            }
-            // 显式预加载：逐个绝对路径 LoadLibrary，结果写日志。
-            // 用 LoadLibraryExA + LOAD_WITH_ALTERED_SEARCH_PATH 确保从本目录解析依赖。
-            typedef HMODULE (WINAPI *PFN_LoadLibraryExA)(LPCSTR, HANDLE, DWORD);
-            const DWORD kAltered = 0x00000008;  // LOAD_WITH_ALTERED_SEARCH_PATH
-            PFN_LoadLibraryExA pLoadEx = k32 ?
-                reinterpret_cast<PFN_LoadLibraryExA>(GetProcAddress(k32, "LoadLibraryExA")) : nullptr;
-            for (const char *dll : kDlls) {
-                char full[MAX_PATH];
-                std::snprintf(full, sizeof(full), "%s\\%s", path, dll);
-                HMODULE h = pLoadEx ? pLoadEx(full, nullptr, kAltered) : LoadLibraryA(full);
-                char buf[300];
-                std::snprintf(buf, sizeof(buf), "[DLL预加载] %s : %s", dll, h ? "OK" : "★失败");
-                diagLog(buf);
-            }
+    std::string dir = moduleDir();  // 基于 __ImageBase，100% 可靠
+    g_bootReport = "[DLL预加载] 目录=" + dir;
+    if (dir.empty()) {
+        g_bootReport += " ★无法获取模块目录";
+        diagLog(g_bootReport);
+        return;
+    }
+
+    // 1) 用绝对路径把本目录加入 DLL 搜索路径（两份 API 都调，互为兜底）
+    SetDllDirectoryA(dir.c_str());
+    typedef BOOL (WINAPI *PFN_AddDllDirectory)(PCWSTR);  // 正确签名：PCWSTR
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    if (k32) {
+        PFN_AddDllDirectory pAdd =
+            reinterpret_cast<PFN_AddDllDirectory>(GetProcAddress(k32, "AddDllDirectory"));
+        if (pAdd) {
+            std::wstring wdir(dir.begin(), dir.end());
+            pAdd(wdir.c_str());
         }
     }
+
+    // 2) 逐个按绝对路径显式加载并持有句柄。LOAD_WITH_ALTERED_SEARCH_PATH
+    //    让 DLL 自己的依赖也从本目录解析。
+    const DWORD kAltered = 0x00000008;  // LOAD_WITH_ALTERED_SEARCH_PATH
+    int held = 0;
+    for (const char *dll : kDlls) {
+        char full[MAX_PATH];
+        std::snprintf(full, sizeof(full), "%s\\%s", dir.c_str(), dll);
+        HMODULE h = LoadLibraryExA(full, nullptr, kAltered);
+        if (h && held < (int)(sizeof(g_heldDlls)/sizeof(g_heldDlls[0]))) {
+            g_heldDlls[held++] = h;  // 持有，不释放
+        }
+        std::string lastErr;
+        if (!h) {
+            DWORD e = GetLastError();
+            char eb[64];
+            std::snprintf(eb, sizeof(eb), " err=%u", e);
+            lastErr = eb;
+        }
+        char buf[320];
+        std::snprintf(buf, sizeof(buf), "\n[DLL预加载] %s : %s%s",
+                      dll, h ? "OK" : "★失败", lastErr.c_str());
+        g_bootReport += buf;
+    }
+    diagLog(g_bootReport);
 }
+
+// 兼容旧调用点
+static void registerDllSearchPath() { ensureDllsLoaded(); }
 #endif
 
 extern "C" {
